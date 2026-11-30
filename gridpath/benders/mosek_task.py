@@ -24,6 +24,7 @@ import gc
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -222,6 +223,26 @@ def write_pyomo_mosek_task(
         solver._solver_model = None
     del mosek
     return task, metadata, env
+
+
+
+def _retry_read(function, *args):
+    """Call a MOSEK vector getter, retrying on MemoryError.
+
+    ``gety``/``getxx`` allocate a vector of the size of the task; with many
+    workers reading at once the allocation can fail transiently (it killed
+    workers in Phase-I). The read is side-effect free, so it is retried
+    after a collection and a pause.
+    """
+    attempts = max(1, int(os.getenv("GRIDPATH_BENDERS_PHASE1_ATTEMPTS", "6")))
+    for attempt in range(1, attempts + 1):
+        try:
+            return function(*args)
+        except MemoryError:
+            gc.collect()
+            if attempt == attempts:
+                raise
+            time.sleep(min(60, 10 * attempt))
 
 
 class MosekTaskRuntime:
@@ -629,6 +650,54 @@ class MosekTaskRuntime:
         slack = x[self._elastic_first:self._elastic_first + len(self._elastic_weights)]
         return float(np.dot(self._elastic_weights, np.maximum(slack, 0.0)))
 
+    def _column_bound_conflicts(self, point, n_var, top=8):
+        """Describe column-bound reasons for an infeasible LP (diagnostic)."""
+        parts = []
+        try:
+            outside = []
+            for name, value in (point or {}).items():
+                column = self.linking_columns.get(name)
+                if column is None:
+                    continue
+                key, lo, up = self.native_bounds[str(column)]
+                lo = lo if math.isfinite(lo) else -math.inf
+                up = up if math.isfinite(up) else math.inf
+                tol = 1e-9 * max(1.0, abs(value))
+                if value < lo - tol or value > up + tol:
+                    outside.append((max(lo - value, value - up), name, value, lo, up))
+            outside.sort(reverse=True)
+            parts.append("%d linking value(s) outside their column bounds%s" % (
+                len(outside),
+                ": " + "; ".join(
+                    "%s = %.6g not in [%.6g, %.6g]" % (n, v, lo, up)
+                    for _, n, v, lo, up in outside[:top]
+                ) if outside else "",
+            ))
+        except Exception as error:
+            parts.append("linking-bound check failed (%r)" % (error,))
+        try:
+            _keys, lowers, uppers = self.task.getvarboundslice(0, n_var)
+            lowers = np.asarray(lowers, dtype=float)
+            uppers = np.asarray(uppers, dtype=float)
+            crossed = np.flatnonzero(lowers > uppers + 1e-9)
+            parts.append("%d column(s) with lower > upper%s" % (
+                len(crossed),
+                ": " + "; ".join(
+                    "%s [%.6g, %.6g]" % (self._column_label(c), lowers[c], uppers[c])
+                    for c in crossed[:top]
+                ) if len(crossed) else "",
+            ))
+        except Exception as error:
+            parts.append("crossed-bound check failed (%r)" % (error,))
+        return "; ".join(parts)
+
+    def _column_label(self, column):
+        for name, col in self.linking_columns.items():
+            if int(col) == int(column):
+                return name
+        return "x%d" % int(column)
+
+
     def phase_one(self, active_names, point, key_label="", diag_groups=8):
         """Native Phase-I on the loaded task (replaces the Pyomo restoration).
 
@@ -741,7 +810,16 @@ class MosekTaskRuntime:
             intercept = min(primal, dual)
             gap = abs(primal - dual) / max(1.0, abs(primal))
             if intercept <= 1e-9:
-                # Feasible after all (numerical trouble in the original LP).
+                # Elastic rows can absorb every row violation, so a zero optimum
+                # with an infeasible original LP means the infeasibility is in
+                # COLUMN bounds (a linking value outside its column's bounds, or
+                # lb > ub), which no row slack can repair.
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s: elastic optimum %.3g although the "
+                    "LP is infeasible; the cause is in column bounds. %s",
+                    key_label, intercept,
+                    self._column_bound_conflicts(point, n_var),
+                )
                 return None
             if gap > float(os.getenv("GRIDPATH_BENDERS_PHASE1_GAP_TOL", "1e-4")):
                 logging.getLogger(__name__).warning(
@@ -749,7 +827,7 @@ class MosekTaskRuntime:
                     key_label, gap,
                 )
                 return None
-            y = np.asarray(task.gety(sol), dtype=float)
+            y = np.asarray(_retry_read(task.gety, sol), dtype=float)
             lambdas = {}
             for name in active_names:
                 value = float(y[int(self.linking_rows[name])])
@@ -760,7 +838,8 @@ class MosekTaskRuntime:
             if os.environ.get("GRIDPATH_BENDERS_PHASE1_DIAG", "1") != "0":
                 try:
                     self._log_phase_one_diagnostic(
-                        key_label, intercept, np.asarray(task.getxx(sol), dtype=float),
+                        key_label, intercept,
+                        np.asarray(_retry_read(task.getxx, sol), dtype=float),
                         n_var, n_con, rows_p, rows_n, weight, lambdas, diag_groups,
                     )
                 except Exception as error:  # diagnostic only

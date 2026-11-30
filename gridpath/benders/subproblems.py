@@ -1215,6 +1215,7 @@ def _native_task_trial(
                         "Set GRIDPATH_BENDERS_CONTINUE_ON_UNBOUNDED=1 to fall back "
                         "to the Pyomo restoration anyway.".format(key, report)
                     )
+            proved_before_phase_one = runtime.proved_infeasible()
             if not recovered and operational_state is None and os.getenv(
                 "GRIDPATH_BENDERS_NATIVE_PHASE1", "1"
             ) != "0":
@@ -1247,7 +1248,9 @@ def _native_task_trial(
                         **phase_one_cut,
                     )
             if not recovered:
-                proved = runtime.proved_infeasible()
+                # phase_one() disposes the task, so the certificate flag read
+                # AFTER it always came back False; use the value read before.
+                proved = proved_before_phase_one
                 log.warning(
                     "Native LP for %s is not optimal; MOSEK infeasibility "
                     "certificate: %s. Status: %s. Falling back to Phase-I "

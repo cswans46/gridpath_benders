@@ -149,6 +149,28 @@ def allocation_required_totals(instance):
                 note(family, pyo.value(param[index]))
         except Exception:
             pass
+    # Fuel-burn and transmission-target budgets: a family variable must be able
+    # to carry the whole period budget (the master has sum == budget rows).
+    for family, param_name in (
+        ("FUEL_BURN_MIN_ABS_ALLOCATION", "fuel_burn_min_unit"),
+        ("FUEL_BURN_MAX_ABS_ALLOCATION", "fuel_burn_max_unit"),
+        ("TRANSMISSION_TARGET_POS_DIR_MIN_ALLOCATION",
+         "transmission_target_pos_dir_min_mwh"),
+        ("TRANSMISSION_TARGET_POS_DIR_MAX_ALLOCATION",
+         "transmission_target_pos_dir_max_mwh"),
+        ("TRANSMISSION_TARGET_NEG_DIR_MIN_ALLOCATION",
+         "transmission_target_neg_dir_min_mwh"),
+        ("TRANSMISSION_TARGET_NEG_DIR_MAX_ALLOCATION",
+         "transmission_target_neg_dir_max_mwh"),
+    ):
+        param = getattr(instance, param_name, None)
+        if param is None:
+            continue
+        try:
+            for index in param:
+                note(family, pyo.value(param[index]))
+        except Exception:
+            pass
     requirement = getattr(instance, "benders_generic_policy_requirement", None)
     if requirement is not None:
         try:
@@ -473,7 +495,7 @@ def _file_targets(instance, path, continuous_names):
 
 
 def project_onto_master(instance, optimiser, targets, share_groups=None,
-                        share_weight=1e-6):
+                        share_weight=1e-6, cap_factor=None):
     """Return the feasible master point closest (weighted L1) to ``targets``.
 
     One LP over the master's constraints and bounds (cuts included, so a
@@ -483,6 +505,8 @@ def project_onto_master(instance, optimiser, targets, share_groups=None,
     """
     if not targets:
         return {}, "no targets"
+    if cap_factor is None:
+        cap_factor = float(getattr(instance, "_benders_cap_factor", 10.0))
     # Groups already described by the plan keep the plan's values; the rest
     # are pulled toward their day-weighted share of the (feasible) budget.
     share_groups = [
@@ -524,6 +548,30 @@ def project_onto_master(instance, optimiser, targets, share_groups=None,
 
         results = optimiser.solve(instance, tee=False)
         term = results.solver.termination_condition
+        # The artificial caps may be too small for a requirement of the master
+        # (solve_planning_problem enlarges them before giving up; the seed
+        # projection is the first solve inside the caps, so it must too).
+        enlarged = 0
+        while (
+            term == TerminationCondition.infeasible
+            and enlarged < MAX_CAP_ENLARGEMENTS
+        ):
+            reg = _registry(instance)
+            everything = {
+                **{n: ("ub", c) for n, c in reg["ub"].items()},
+                **{n: ("lb", c) for n, c in reg["lb"].items()},
+            }
+            if not everything:
+                break
+            enlarge_artificial_caps(instance, everything, cap_factor)
+            enlarged += 1
+            print(
+                "Seed projection infeasible inside the artificial caps; "
+                "enlarged %d bound(s) x%g (attempt %d)."
+                % (len(everything), cap_factor, enlarged)
+            )
+            results = optimiser.solve(instance, tee=False)
+            term = results.solver.termination_condition
         if term != TerminationCondition.optimal:
             return {}, "projection LP ended with %s" % term
         projected = {}
