@@ -15,16 +15,28 @@ from pyomo.environ import (
     SolverFactory,
 )
 from pyomo.opt import SolverStatus, TerminationCondition
+from gridpath.benders.mosek_task import clip_linking_value, LinkingBoundViolation
 
 from gridpath.benders.master_start import (
     MAX_CAP_ENLARGEMENTS,
     apply_scaled_caps,
-    enlarge_artificial_caps,
+    enlarge_all_artificial_caps,
     register_artificial_cap,
 )
 
 logger = logging.getLogger(__name__)
 BENDERS_THETA_SCALE = 1e9
+
+
+def solver_maximization_upper_bound(results):
+    """Conservatively handle LP adapters that swap primal and dual bounds."""
+    bounds = [
+        getattr(results.problem, name, None)
+        for name in ("lower_bound", "upper_bound")
+    ]
+    if any(bound is None or not math.isfinite(float(bound)) for bound in bounds):
+        raise ValueError("solver did not report both finite objective bounds")
+    return max(float(bound) for bound in bounds)
 
 
 # -------------------------------------------------------------------------
@@ -42,6 +54,79 @@ class PlanningSolution:
 # -------------------------------------------------------------------------
 
 BENDERS_MASTER_VARIABLE_CAP = 1e8
+
+
+def _retry_master_bound_violation(
+    instance, planning_variables, optimiser, required_variables, initial_error,
+):
+    """Retry native MOSEK without relaxing the master or clipping tolerance."""
+    if not str(getattr(optimiser, "name", "")).lower().startswith("mosek"):
+        raise initial_error
+
+    attempts = (
+        ("tighter interior-point feasibility", {
+            "MSK_DPAR_INTPNT_TOL_PFEAS": "1e-10",
+            "MSK_DPAR_INTPNT_TOL_DFEAS": "1e-10",
+            "MSK_DPAR_INTPNT_CO_TOL_PFEAS": "1e-10",
+            "MSK_DPAR_INTPNT_CO_TOL_DFEAS": "1e-10",
+        }),
+        ("primal simplex", {
+            "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+            "MSK_DPAR_BASIS_TOL_X": "1e-9",
+        }),
+    )
+    if any(
+        not var.fixed and (var.is_integer() or var.is_binary())
+        for var in instance.component_data_objects(Var, active=True)
+    ):
+        attempts = attempts[:1]
+    option_names = {name for _, options in attempts for name in options}
+    saved_options = {
+        name: optimiser.options[name]
+        for name in option_names if name in optimiser.options
+    }
+    interior_point = getattr(optimiser, "_benders_interior_point", False)
+    error = initial_error
+    try:
+        for label, options in attempts:
+            logger.warning(
+                "Master solution violates a variable bound: %s. "
+                "Re-solving the unchanged master with %s.", error, label,
+            )
+            optimiser.options.update(options)
+            if label == "primal simplex":
+                optimiser._benders_interior_point = False
+            results = optimiser.solve(instance, tee=False)
+            if (
+                results.solver.status != SolverStatus.ok
+                or results.solver.termination_condition != TerminationCondition.optimal
+            ):
+                raise RuntimeError(
+                    "Master bound-validation retry failed "
+                    f"({label}): {results.solver.status}, "
+                    f"{results.solver.termination_condition}."
+                )
+            try:
+                solution = process_planning_sol(
+                    instance, planning_variables,
+                    required_variables=required_variables,
+                )
+            except LinkingBoundViolation as retry_error:
+                error = retry_error
+                continue
+            logger.info("Master bound-validation retry succeeded with %s.", label)
+            return solution, results
+        raise RuntimeError(
+            "Master variable bounds still fail validation after numerical "
+            f"retries; no trial point will be dispatched. Last violation: {error}"
+        ) from error
+    finally:
+        for name in option_names:
+            if name in saved_options:
+                optimiser.options[name] = saved_options[name]
+            elif name in optimiser.options:
+                del optimiser.options[name]
+        optimiser._benders_interior_point = interior_point
 
 
 def solve_planning_problem(
@@ -160,15 +245,17 @@ def solve_planning_problem(
             reg = getattr(instance, "_benders_artificial_caps", None)
             if not reg or not (reg["ub"] or reg["lb"]):
                 break
-            everything = {
-                **{n: ("ub", c) for n, c in reg["ub"].items()},
-                **{n: ("lb", c) for n, c in reg["lb"].items()},
-            }
-            enlarge_artificial_caps(instance, everything, factor)
+            if getattr(instance, "_benders_caps_frozen", False):
+                raise RuntimeError(
+                    "Planning problem infeasible inside artificial caps; "
+                    "caps are frozen because expanding them would invalidate "
+                    "recourse bounds and existing big-M cuts."
+                )
+            n_enlarged = enlarge_all_artificial_caps(instance, factor)
             logger.warning(
                 "Planning problem infeasible inside the artificial caps; "
                 "enlarged %d bound(s) x%g (attempt %d).",
-                len(everything), factor, attempt + 1,
+                n_enlarged, factor, attempt + 1,
             )
             results = optimiser.solve(instance, tee=False)
             status = results.solver.status
@@ -190,14 +277,28 @@ def solve_planning_problem(
             f"Termination: {termination}"
         )
 
-    planning_sol = process_planning_sol(
-        instance,
-        planning_variables,
-        required_variables=required_variables,
-    )
+    try:
+        planning_sol = process_planning_sol(
+            instance,
+            planning_variables,
+            required_variables=required_variables,
+        )
+    except LinkingBoundViolation as error:
+        planning_sol, results = _retry_master_bound_violation(
+            instance, planning_variables, optimiser, required_variables, error,
+        )
 
-    # Evaluate the objective directly from the solved model.
-    UB = value(instance.MasterObjective)
+    # MIP solver "optimal" statuses can still allow a relative MIP gap; the
+    # loaded incumbent objective is not an upper bound. Some LP adapters swap
+    # the primal/dual labels, so use the larger of the reported bounds.
+    try:
+        solver_upper_bound = solver_maximization_upper_bound(results)
+    except (AttributeError, ValueError) as error:
+        raise RuntimeError(
+            "Planning solver did not report finite objective bounds; "
+            "the Benders upper bound cannot be certified."
+        ) from error
+    UB = max(value(instance.MasterObjective), solver_upper_bound)
 
     return planning_sol, UB, results
 
@@ -292,38 +393,21 @@ def add_approximate_variable_cost(instance, benders_subproblems):
 
 def set_recourse_cost_lower_bounds(instance, recourse_cost_lower_bounds):
     """Set valid lower bounds on net operational cost theta variables."""
-    instance.ThetaLowerBound.clear()
     finite = {}
     for subproblem_key, lower_bound in recourse_cost_lower_bounds.items():
         if lower_bound is not None and math.isfinite(float(lower_bound)):
             finite[subproblem_key] = float(lower_bound)
+    missing = [key for key in instance.vTHETA if key not in finite]
+    if missing:
+        raise ValueError(
+            "Missing or nonfinite recourse cost lower bounds for "
+            f"subproblems: {missing!r}"
+        )
+    instance.ThetaLowerBound.clear()
     for subproblem_key, lower_bound in finite.items():
         instance.ThetaLowerBound.add(
             instance.vTHETA[subproblem_key] >= lower_bound / BENDERS_THETA_SCALE
         )
-
-    # A subproblem whose relaxation bound could not be computed (for instance
-    # because free policy-allocation columns make the bound LP unbounded) would
-    # leave its theta without any lower bound. Until that subproblem has an
-    # optimality cut, the master (a maximisation of -theta) is then UNBOUNDED
-    # (seen in the scenario-18 run: vTHETA[1] free, cost -1e9, ray 1). Give
-    # such thetas a conservative floor: 1e3 times the largest finite bound found
-    # for the other subproblems, or 1e15 if none exists. It is only a numerical
-    # guard: real optimality cuts bind long before it does.
-    missing = [key for key in instance.vTHETA if key not in finite]
-    if missing:
-        reference = max((abs(v) for v in finite.values()), default=1.0e12)
-        floor = -1.0e3 * max(reference, 1.0e12)
-        for subproblem_key in missing:
-            instance.ThetaLowerBound.add(
-                instance.vTHETA[subproblem_key] >= floor / BENDERS_THETA_SCALE
-            )
-        logger.warning(
-            "Benders: %d subproblem(s) have no relaxation lower bound on their "
-            "recourse cost (e.g. %s); their theta gets the floor %.3g.",
-            len(missing), missing[:3], floor,
-        )
-
 
 def process_planning_sol(
     instance,
@@ -337,6 +421,7 @@ def process_planning_sol(
     without values are tolerated only when they are not required by
     any operational subproblem.
 
+    Bound roundoff is normalized before dispatch and objective evaluation.
     Values are returned without integer/binary rounding.
     """
 
@@ -381,7 +466,15 @@ def process_planning_sol(
             )
             continue
 
-        planning_values[name] = float(val)
+        var = var_lookup[name]
+        normalized = clip_linking_value(name, val, var.bounds)
+        if normalized != float(val):
+            var.set_value(normalized)
+            logger.debug(
+                "Normalized master bound roundoff for %s: %.12g -> %.12g.",
+                name, val, normalized,
+            )
+        planning_values[name] = normalized
 
     planning_cost_value = value(
         instance.ePlanningNPV,

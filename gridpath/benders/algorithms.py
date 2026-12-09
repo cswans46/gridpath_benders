@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from copy import deepcopy
+from collections import deque
 import os
 import math
 import time
@@ -8,8 +9,6 @@ import pyomo.environ as pyo
 from pyomo.environ import (
     SolverFactory,
     Constraint,
-    Integers,
-    Binary,
 )
 from pyomo.opt import TerminationCondition
 import multiprocessing as mp
@@ -39,7 +38,6 @@ from gridpath.benders.master_start import (
     resolve_seed_targets,
     save_plan,
     scaled_cap_value,
-    validate_artificial_caps,
 )
 from gridpath.benders.linking_bounds import (
     apply_zero_linking_bounds,
@@ -62,6 +60,7 @@ from gridpath.benders.mosek_benders import (
     create_mosek_benders_solver,
 )
 from gridpath.benders.gams_benders_solver import create_gams_solver
+from gridpath.benders.allocation_names import is_signed_performance_standard_allocation
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +80,7 @@ class BendersMemoryCoordinator:
         self.temporary = context.Array("q", worker_count, lock=False)
         self.condition = context.Condition(context.RLock())
 
-    def _overcommit_allowed(self, requested_total, worker_index):
+    def _overcommit_allowed(self, requested_total, worker_index, reason="after a stalled wait"):
         """True if the OS reports enough free memory to exceed the soft budget."""
         if os.getenv("GRIDPATH_BENDERS_MEMORY_OVERCOMMIT", "1") == "0":
             return False
@@ -95,8 +94,8 @@ class BendersMemoryCoordinator:
             if allowed:
                 print(
                     "[benders-mem] worker %d admitted %.2f GiB over the soft "
-                    "budget after a stalled wait (OS available %.1f GiB)." % (
-                        worker_index, excess / 1024**3, available / 1024**3),
+                    "budget %s (OS available %.1f GiB)." % (
+                        worker_index, excess / 1024**3, reason, available / 1024**3),
                     flush=True,
                 )
             return allowed
@@ -131,6 +130,18 @@ class BendersMemoryCoordinator:
             # which nothing moved for ``wait_timeout`` seconds is an error.
             last_total = sum(self.persistent) + sum(self.temporary)
             while requested_total > self.budget_bytes:
+                # With no other temporary reservations, waiting cannot free
+                # capacity: idle workers retain their persistent footprints.
+                other_temporary = sum(self.temporary) - self.temporary[worker_index]
+                if (
+                    other_temporary == 0
+                    and os.getenv("GRIDPATH_BENDERS_EARLY_OVERCOMMIT", "0") == "1"
+                    and self._overcommit_allowed(
+                        requested_total, worker_index,
+                        "to avoid an idle-worker deadlock",
+                    )
+                ):
+                    break
                 total_now = sum(self.persistent) + sum(self.temporary)
                 if total_now != last_total:
                     last_total = total_now
@@ -257,13 +268,86 @@ def _gap_stalled(gap_hist, n_iter, gap_floor):
         and min(recent) >= best_before * (1 - 1e-9)
     )
 
-def _get_from_worker(queue, process, key):
+
+def _convergence_gaps(ub, lb, relative_tolerance, absolute_tolerance):
+    """Return convergence and gaps for a maximization problem.
+
+    The absolute tolerance is a floor for small objectives only: at 1e12 a
+    1e-4 gap is below double precision, so the relative tolerance governs.
+    """
+    if not (math.isfinite(ub) and math.isfinite(lb)):
+        return False, math.inf, math.inf
+    absolute_gap = abs(ub - lb)
+    relative_gap = absolute_gap / max(abs(ub), 1e-10)
+    effective_absolute_tolerance = max(
+        absolute_tolerance, relative_tolerance * max(abs(ub), abs(lb))
+    )
+    converged = (
+        relative_gap <= relative_tolerance
+        and absolute_gap <= effective_absolute_tolerance
+        and lb <= ub + relative_tolerance * abs(ub)
+    )
+    return converged, relative_gap, absolute_gap
+
+
+def _uncapped_master_upper_bound(instance, optimiser, has_state_cuts=False):
+    """Solve a relaxation without artificial caps or cap-dependent theta bounds."""
+    if has_state_cuts:
+        return None, "state-conditioned cuts may depend on artificial bounds"
+    registry = getattr(instance, "_benders_artificial_caps", {})
+    sides = {
+        "lb": registry.get("lb", {}),
+        "ub": registry.get("ub", {}),
+    }
+    if not any(sides.values()):
+        return None, "no artificial caps"
+
+    saved = []
+    theta_bounds = getattr(instance, "ThetaLowerBound", None)
+    theta_was_active = theta_bounds is not None and theta_bounds.active
+    try:
+        for side, entries in sides.items():
+            for name in entries:
+                var = instance.find_component(name)
+                if var is None:
+                    raise ValueError(f"Artificially capped variable {name!r} is missing")
+                if side == "lb":
+                    saved.append((var, side, var._lb))
+                    var.setlb(None)
+                else:
+                    saved.append((var, side, var._ub))
+                    var.setub(None)
+        if theta_was_active:
+            theta_bounds.deactivate()
+        results = optimiser.solve(instance, tee=False, load_solutions=False)
+        termination = results.solver.termination_condition
+        if termination != TerminationCondition.optimal:
+            return None, f"uncapped master relaxation ended with {termination}"
+        try:
+            upper_bound = solver_maximization_upper_bound(results)
+        except (AttributeError, ValueError):
+            return None, "uncapped master solver returned incomplete objective bounds"
+        return upper_bound, None
+    finally:
+        for var, side, bound in reversed(saved):
+            if side == "lb":
+                var.setlb(bound)
+            else:
+                var.setub(bound)
+        if theta_was_active:
+            theta_bounds.activate()
+
+
+def _get_from_worker(queue, process, key, deadline=None):
     """Blocking queue read that notices a dead worker and stays interruptible."""
     import queue as queue_module
 
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for Benders worker {key}")
         try:
-            return queue.get(timeout=1.0)
+            timeout = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))
+            return queue.get(timeout=timeout)
         except queue_module.Empty:
             if not process.is_alive():
                 try:
@@ -289,7 +373,8 @@ def _light_planning_sol(planning_sol, names):
     )
 
 
-def _dispatch_window(keys, make_message, window, input_queues, output_queues, workers):
+def _dispatch_window(keys, make_message, window, input_queues, output_queues, workers,
+                     deadline=None):
     """
     Send one message to each worker in `keys`, keeping at most `window`
     requests in flight, and return {key: result} in the order of `keys`.
@@ -305,6 +390,11 @@ def _dispatch_window(keys, make_message, window, input_queues, output_queues, wo
     results = {}
 
     while pending or in_flight:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for {len(in_flight)} Benders worker(s); "
+                f"{len(pending)} subproblem(s) had not started."
+            )
         while pending and len(in_flight) < window:
             key = pending.popleft()
             input_queues[key].put(make_message(key))
@@ -337,6 +427,15 @@ def _dispatch_window(keys, make_message, window, input_queues, output_queues, wo
     return {key: results[key] for key in keys}
 
 
+def _terminate_workers(workers):
+    """Stop only worker processes created by this Benders run."""
+    for process in workers.values():
+        if process.is_alive():
+            process.terminate()
+    for process in workers.values():
+        process.join()
+
+
 def benders(
     planning_problem,
     dynamic_components,
@@ -348,14 +447,48 @@ def benders(
     parsed_arguments,
     solver_options=None,
 ):
+    """Run Benders and always release the workers created by this run."""
+    workers = {}
+    discrete_domains = [
+        (v, v.domain, v.lb, v.ub)
+        for v in all_variables(planning_problem)
+        if v.is_binary() or v.is_integer()
+    ]
+    try:
+        return _benders_impl(
+            planning_problem, dynamic_components, scenario_directory,
+            benders_subproblems, linking_vars, setup, multi_stage,
+            parsed_arguments, solver_options, workers,
+        )
+    finally:
+        _terminate_workers(workers)
+        for var, domain, lower, upper in discrete_domains:
+            var.domain = domain
+            var.setlb(lower)
+            var.setub(upper)
+
+
+def _benders_impl(
+    planning_problem,
+    dynamic_components,
+    scenario_directory,
+    benders_subproblems,
+    linking_vars,
+    setup,
+    multi_stage,
+    parsed_arguments,
+    solver_options=None,
+    workers=None,
+):
     """Run Benders decomposition over the planning master and recourse workers.
 
     The routine initializes the master, starts one persistent worker per
     operational subproblem, and iterates between recourse solves, cut
     generation, bound updates, and a new master solve. With ``pj_relax``,
     it first solves a continuous master relaxation, then restores master
-    integrality and continues with discrete-state cuts. Stabilization only
-    selects the next trial point; it does not change the master cuts.
+    integrality. All cuts use the global operational LP relaxation; true MIP
+    evaluations provide feasible incumbents. Stabilization only selects the
+    next trial point.
     """
     print("Running Benders decomposition...")
 
@@ -370,6 +503,10 @@ def benders(
     conv_tol = setup["ConvTol"]
     abs_gap_tol = setup.get("AbsGapTol", math.inf)
     max_cpu = setup["MaxCpuTime"]
+    max_cpu = float(max_cpu)
+    if math.isnan(max_cpu) or max_cpu <= 0:
+        raise ValueError("MaxCpuTime must be positive.")
+    deadline = time.monotonic() + max_cpu if math.isfinite(max_cpu) else None
     gamma = setup["StabParam"]
     stab_dynamic = setup["StabDynamic"]
 
@@ -380,7 +517,7 @@ def benders(
 
     operational_discrete_method = setup.get(
         "OperationalDiscreteMethod",
-        "pj_relax",
+        "fixed_z",
     )
 
     stabilization_method = setup.get(
@@ -441,9 +578,6 @@ def benders(
 
     term_status = "NONE"
 
-    # linearized runs the global P&J relaxed phase and then adds big-M activation
-    # cuts. djc is a separate routine: a pure MIP master with native MOSEK DJCs,
-    # seeded with one cut in every binary state.
     requested_master_method = master_discrete_method
     solver_interface_name = str(parsed_arguments.solver).lower()
     gams_options = dict(solver_options or {})
@@ -463,8 +597,17 @@ def benders(
             master_discrete_method != "pj_relax"
     )
 
-    benders_states = {}
-    benders_feasibility_states = {}
+    if requested_master_method in ("djc", "linearized"):
+        logger.warning(
+            "MasterDiscreteMethod=%r retains its master-domain behavior, but "
+            "state-conditioned cuts are disabled; globally valid LP cuts "
+            "are used instead.", requested_master_method,
+        )
+    if requested_master_method == "djc" and setup.get("DjcSeedStates", False):
+        raise ValueError(
+            "DjcSeedStates is unsupported: enumerated states are not "
+            "necessarily feasible master plans. Use a projected SeedPlan."
+        )
 
     planning_constraint_names = {
         component.name
@@ -493,6 +636,9 @@ def benders(
     integer_vars = [
         v for v in planning_variables
         if v.is_integer() and not v.is_binary()
+    ]
+    original_discrete_domains = [
+        (v, v.domain, v.lb, v.ub) for v in integer_vars + binary_vars
     ]
     
     # ---------------------------------------------------------
@@ -544,11 +690,10 @@ def benders(
 
     if master_discrete_method == "pj_relax":
 
-        for v in integer_vars:
+        for v, _, lower, upper in original_discrete_domains:
             v.domain = pyo.Reals
-
-        for v in binary_vars:
-            v.domain = pyo.UnitInterval
+            v.setlb(lower)
+            v.setub(upper)
 
         master_integrality_restored = False
 
@@ -714,7 +859,8 @@ def benders(
 
     ctx = mp.get_context("spawn")
 
-    workers = {}
+    if workers is None:
+        workers = {}
     input_queues = {}
     output_queues = {}
 
@@ -792,8 +938,13 @@ def benders(
     # releases the temporary startup reservation before READY. The semaphore
     # separately limits simultaneous model builds / initial recourse solves.
     for key in worker_keys:
-        
-        result = _get_from_worker(output_queues[key], workers[key], key)
+        try:
+            result = _get_from_worker(
+                output_queues[key], workers[key], key, deadline=deadline
+            )
+        except (TimeoutError, RuntimeError):
+            _terminate_workers(workers)
+            raise
 
         if result["status"] != "READY":
             raise RuntimeError(
@@ -866,6 +1017,9 @@ def benders(
             planning_problem,
             recourse_cost_lower_bounds,
         )
+        # The worker bounds were computed over the current linking-variable
+        # box. Expanding it would invalidate both theta bounds and big-M cuts.
+        planning_problem._benders_caps_frozen = True
 
     # ---------------------------------------------------------
     # Initially solve planning problem
@@ -936,42 +1090,11 @@ def benders(
         if v.name in seen_continuous
     ]
     relaxed_recourse_samples = {
-        key: []
+        key: deque(maxlen=32)
         for key in worker_keys
     }
 
-    # DJC seeding: cuts are valid only in the state where they are generated,
-    # so unvisited states are bounded only by the loose global recourse bound.
-    # Evaluate every joint binary state once (continuous linking variables at
-    # their lower bound) so each state starts with a cut.
     djc_seeds = []
-    if requested_master_method == "djc" and setup.get("DjcSeedStates", False):
-        seed_names = sorted(
-            {
-                name
-                for key in worker_keys
-                for name in linking_variables_sub_by_type[key]["binary"]
-            }
-        )
-        seed_max = int(setup.get("DjcSeedMaxStates", 1024))
-        if seed_names and 2 ** len(seed_names) <= seed_max:
-            for code in range(2 ** len(seed_names)):
-                seed_sol = deepcopy(planning_sol)
-                for name in seen_continuous:
-                    if name in seed_sol.values:
-                        seed_sol.values[name] = 0.0
-                for bit, name in enumerate(seed_names):
-                    seed_sol.values[name] = float((code >> bit) & 1)
-                djc_seeds.append(seed_sol)
-            logger.info(
-                "DJC: seeding %d binary states over %d binary linking "
-                "variables.", len(djc_seeds), len(seed_names),
-            )
-        elif seed_names:
-            logger.warning(
-                "DJC: %d binary linking variables exceed DjcSeedMaxStates; "
-                "no state seeding.", len(seed_names),
-            )
     # Seeded start (--benders_seed_plan): project a sensible plan onto the
     # master's feasible set and evaluate it first, so the first cuts are
     # taken at a meaningful point rather than at a capped optimum.
@@ -1013,7 +1136,14 @@ def benders(
     if djc_seeds:
         planning_sol = djc_seeds.pop(0)
     evaluating_seed = bool(n_seeds)
+    if artificial_cap_count(planning_problem):
+        logger.warning(
+            "Benders bounds and gaps are provisional within artificial caps; "
+            "the uncapped master relaxation must be solved before optimality "
+            "can be certified."
+        )
 
+    workers_terminated = False
     for k in range(max_iter + 1 + n_seeds):
         # ---------------------------------------------------------
         # Send current planning solution to every operational worker
@@ -1030,22 +1160,35 @@ def benders(
             _elastic_penalty = float(setup.get("ElasticPenalty", 0.1)) * (
                 float(setup.get("ElasticGrowth", 2.0)) ** k
             )
-        subop_sol = _dispatch_window(
-            worker_keys,
-            lambda key: {
-                "planning_sol": _light_planning_sol(
-                    _iteration_planning_sol, linking_variables_sub[key]
-                ),
-                "master_discrete_method": master_discrete_method,
-                "operational_discrete_method": operational_discrete_method,
-                "master_integrality_restored": master_integrality_restored,
-                "elastic_penalty": _elastic_penalty,
-            },
-            worker_batch_size,
-            input_queues,
-            output_queues,
-            workers,
-        )
+        try:
+            subop_sol = _dispatch_window(
+                worker_keys,
+                lambda key: {
+                    "planning_sol": _light_planning_sol(
+                        _iteration_planning_sol, linking_variables_sub[key]
+                    ),
+                    # Globally valid cuts require the operational LP
+                    # relaxation, including relaxed discrete linking vars.
+                    "master_discrete_method": "pj_relax",
+                    "operational_discrete_method": "pj_relax",
+                    "master_integrality_restored": False,
+                    "elastic_penalty": _elastic_penalty,
+                },
+                worker_batch_size,
+                input_queues,
+                output_queues,
+                workers,
+                deadline=deadline,
+            )
+        except TimeoutError as error:
+            logger.warning("%s", error)
+            _terminate_workers(workers)
+            workers_terminated = True
+            term_status = "TIMELIMIT"
+            break
+        except RuntimeError:
+            _terminate_workers(workers)
+            raise
 
         # ---------------------------------------------------------
         # Determine Benders phases (from setup dictionary)
@@ -1053,87 +1196,38 @@ def benders(
         # Master-discrete handling concerns investment/linking variables;
         # OperationalDiscreteMethod independently controls recourse vars.
 
-        has_discrete_linking_vars = any(
-            linking_variables_sub_by_type[w]["binary"]
-            or linking_variables_sub_by_type[w]["integer"]
-            for w in linking_variables_sub_by_type
-        )
-
         pj_relaxed_phase = (
                 master_discrete_method == "pj_relax"
                 and not master_integrality_restored
         )
+        mip_keys = [
+            key for key, result in subop_sol.items() if result.get("is_mip")
+        ]
+        if mip_keys and operational_discrete_method == "pj_relax":
+            raise ValueError(
+                "OperationalDiscreteMethod='pj_relax' cannot certify the "
+                "original problem when operational integer variables exist. "
+                "Use 'fixed_z' for separate MIP incumbent evaluations."
+            )
 
-        pj_discrete_phase = (
-                master_discrete_method == "pj_relax"
-                and master_integrality_restored
-                and has_discrete_linking_vars
-        )
-
-        linearized_phase = (
-                master_discrete_method == "linearized"
-                and has_discrete_linking_vars
-        )
-
-        djc_phase = (
-                master_discrete_method == "djc"
-                and has_discrete_linking_vars
-        )
-
-        discrete_cut_phase = (
-                pj_discrete_phase
-                or linearized_phase
-                or djc_phase
-        )
-
+        # Every trial requests globally valid relaxation cuts. State-specific
+        # fixed-z cuts are not valid bounds for integer operational recourse.
         # ---------------------------------------------------------
         # Process subproblem results
         # ---------------------------------------------------------
 
         for result_key, result in subop_sol.items():
 
-            # -----------------------------------------------------
-            # Feasibility cuts
-            # -----------------------------------------------------
-
-            add_benders_feasibility_cut(
-                planning_problem=planning_problem,
-                result_key=result_key,
-                result=result,
-                linking_variables_sub_by_type=(
-                    linking_variables_sub_by_type
-                ),
-                planning_sol=planning_sol,
-                master_discrete_method=master_discrete_method,
-                master_integrality_restored=(
-                    master_integrality_restored
-                ),
-                cut_id=k,
-                benders_feasibility_states=benders_feasibility_states,
-                native_state_cuts=(
-                    master_discrete_method == "pj_relax"
-                    and master_integrality_restored
-                    and use_native_djc
-                ),
-            )
-
-            # -----------------------------------------------------
-            # P&J relaxed phase
-            #
-            # Discrete master variables have been relaxed to
-            # continuous variables.
-            #
-            # Therefore we use ordinary Benders cuts over the
-            # relaxed linking-variable space.
-            # -----------------------------------------------------
-
-            if pj_relaxed_phase:
+            if (
+                result.get("continuous_lambda") is not None
+                and result.get("continuous_point") is not None
+            ):
 
                 if not result["feasible"]:
                     for previous_sample in relaxed_recourse_samples[
                         result_key
                     ]:
-                        cut_at_sample = float(result["op_cost"])
+                        cut_at_sample = float(result.get("cut_cost", result["op_cost"]))
                         cut_scale = max(
                             1.0,
                             abs(float(result["op_cost"])),
@@ -1182,7 +1276,7 @@ def benders(
                     benders_point=(
                         result["continuous_point"]
                     ),
-                    op_cost=float(result["op_cost"]),
+                    op_cost=float(result.get("cut_cost", result["op_cost"])),
                     theta_coeff=result.get(
                         "theta_coeff",
                         1.0,
@@ -1193,7 +1287,7 @@ def benders(
                     for previous_sample in relaxed_recourse_samples[
                         result_key
                     ]:
-                        cut_at_sample = float(result["op_cost"]) + sum(
+                        cut_at_sample = float(result.get("cut_cost", result["op_cost"])) + sum(
                             float(dual)
                             * (
                                 float(previous_sample["point"][name])
@@ -1234,124 +1328,10 @@ def benders(
                         }
                     )
 
-            # -----------------------------------------------------
-            # P&J discrete phase
-            #
-            # Integer/binary master variables have now been
-            # restored.
-            #
-            # Register the discrete state. The actual state-
-            # conditioned Benders cuts are added below, after ALL
-            # subproblems have been processed.
-            # -----------------------------------------------------
-
-            elif pj_discrete_phase:
-                discrete_linking_vars = (
-                    linking_variables_sub_by_type[result_key]["binary"]
-                    + linking_variables_sub_by_type[result_key]["integer"]
-                )
-
-                if discrete_linking_vars:
-
-                    if result["feasible"]:
-                        register_benders_state(
-                            benders_states=benders_states,
-                            subproblem_key=result_key,
-                            result=result,
-                        )
-
-                    # Infeasible discrete subproblems are handled by
-                    # add_benders_feasibility_cut() above.
-
-                else:
-
-                    # Continuous-only subproblems always use ordinary
-                    # continuous Benders cuts, including feasibility cuts.
-                    add_relaxed_benders_cut(
-                        planning_problem=planning_problem,
-                        subproblem_key=result_key,
-                        linking_vars=result["continuous_lambda"].keys(),
-                        benders_lambda=result["continuous_lambda"],
-                        benders_point=result["continuous_point"],
-                        op_cost=result["op_cost"],
-                        theta_coeff=result.get("theta_coeff", 1.0),
-                    )
-
-            # -----------------------------------------------------
-            # Linearized combinatorial Benders
-            # -----------------------------------------------------
-
-            elif linearized_phase:
-
-                register_benders_state(
-                    benders_states=benders_states,
-                    subproblem_key=result_key,
-                    result=result,
-                )
-
-            # -----------------------------------------------------
-            # Native DJC
-            # -----------------------------------------------------
-
-            elif djc_phase:
-
-                register_benders_state(
-                    benders_states=benders_states,
-                    subproblem_key=result_key,
-                    result=result,
-                )
-
-            # -----------------------------------------------------
-            # Ordinary continuous Benders
-            #
-            # This occurs when there are no discrete linking
-            # variables.
-            # -----------------------------------------------------
-
             else:
-
-                add_relaxed_benders_cut(
-                    planning_problem=planning_problem,
-                    subproblem_key=result_key,
-                    linking_vars=(
-                        result["continuous_lambda"].keys()
-                    ),
-                    benders_lambda=(
-                        result["continuous_lambda"]
-                    ),
-                    benders_point=(
-                        result["continuous_point"]
-                    ),
-                    op_cost=result["op_cost"],
-                    theta_coeff=result.get(
-                        "theta_coeff",
-                        1.0,
-                    ),
+                raise RuntimeError(
+                    f"Subproblem {result_key} returned no LP cut data."
                 )
-
-        # ---------------------------------------------------------
-        # Add discrete-state Benders cuts AFTER all subproblems
-        # have been processed.
-        # ---------------------------------------------------------
-
-        if discrete_cut_phase:
-            update_planning_problem_multi_cuts(
-                planning_problem=planning_problem,
-                benders_states=benders_states,
-                benders_feasibility_states=(
-                    benders_feasibility_states
-                ),
-                linking_variables_sub_by_type=(
-                    linking_variables_sub_by_type
-                ),
-                master_discrete_method=master_discrete_method,
-                master_integrality_restored=(
-                    master_integrality_restored
-                ),
-                recourse_lower_bounds=recourse_cost_lower_bounds,
-                optimiser=optimiser,
-                native_djc=use_native_djc,
-            )
 
         # ---------------------------------------------------------
         # Evaluate feasible incumbent
@@ -1360,14 +1340,56 @@ def benders(
         # An evaluation that used elastic violation is not a feasible plan:
         # its cuts are valid (penalised cost <= true cost) but it must not
         # set the lower bound.
-        if all(
+        incumbent_results = subop_sol
+        lp_candidate_feasible = all(
             result["feasible"]
             and float(result.get("elastic_violation") or 0.0) <= 1e-6
             for result in subop_sol.values()
-        ):
+        )
+        if lp_candidate_feasible and mip_keys and not pj_relaxed_phase:
+            try:
+                mip_results = _dispatch_window(
+                    mip_keys,
+                    lambda key: {
+                        "command": "MIP_INCUMBENT",
+                        "planning_sol": _light_planning_sol(
+                            planning_sol, linking_variables_sub[key]
+                        ),
+                    },
+                    worker_batch_size,
+                    input_queues,
+                    output_queues,
+                    workers,
+                    deadline=deadline,
+                )
+            except TimeoutError as error:
+                logger.warning("%s", error)
+                _terminate_workers(workers)
+                workers_terminated = True
+                term_status = "TIMELIMIT"
+                break
+            for key, mip_result in mip_results.items():
+                if "error" in mip_result:
+                    raise RuntimeError(mip_result["error"])
+            if not all(result["feasible"] for result in mip_results.values()):
+                logger.warning(
+                    "An operational MIP is infeasible at the current plan; "
+                    "LP cuts cannot exclude that integer-only infeasibility."
+                )
+                term_status = "INTEGER_RECOURSE"
+                break
+            incumbent_results = {
+                key: (
+                    dict(result, op_cost=mip_results[key]["op_cost"])
+                    if key in mip_results else result
+                )
+                for key, result in subop_sol.items()
+            }
+
+        if lp_candidate_feasible:
             LB_new = compute_incumbent_npv(
                 planning_sol,
-                subop_sol,
+                incumbent_results,
             )
 
             # A complete feasible recourse evaluation gives a valid lower
@@ -1384,7 +1406,7 @@ def benders(
                 # Shallow copy is enough: every iteration builds a fresh subop_sol
                 # from newly unpickled worker results, which are not mutated
                 # after the incumbent check
-                subop_sol_best = dict(subop_sol)
+                subop_sol_best = dict(incumbent_results)
 
         # ---------------------------------------------------------
         # Complete P&J-style feasibility restoration
@@ -1470,20 +1492,8 @@ def benders(
         # Calculate Convergence
         # ---------------------------------------------------------
         # Try this fix if there are no planning variables. I think it should lead to the same thing.
-        if UB != math.inf and LB != -math.inf:
-            gap = abs(UB - LB) / max(abs(UB), 1e-10)
-            absolute_gap = abs(UB - LB)
-        else:
-            gap = math.inf
-            absolute_gap = math.inf
-
-        # Convergence is governed by the relative gap (ConvTol). The absolute
-        # tolerance is not required: at large objectives it is below double
-        # precision. LB may exceed UB only by the relative tolerance.
-        effective_abs_gap_tol = abs_gap_tol
-        converged = (
-            gap <= conv_tol
-            and LB <= UB + conv_tol * abs(UB)
+        converged, gap, absolute_gap = _convergence_gaps(
+            UB, LB, conv_tol, abs_gap_tol
         )
         if LB > UB:
             logger.warning(
@@ -1495,108 +1505,30 @@ def benders(
         # ---------------------------------------------------------
         # Validate artificial caps before accepting convergence
         # ---------------------------------------------------------
-        # A cap that is active at the master optimum may have shaped the
-        # optimum, so the bound is not yet a bound for the uncapped master.
-        # Enlarge the active caps and re-solve; earlier UBs were computed
-        # over the smaller box and are discarded.
-        if converged and pj_initialization_complete:
-            if bound_strategy != "scaled_caps":
-                active = active_artificial_caps(
-                    planning_problem, unst_planning_sol.values
-                )
-                if active:
-                    logger.warning(
-                        "%d artificial bound(s) are active at the final "
-                        "master optimum (for example %s); the upper bound "
-                        "holds only within those caps. Use "
-                        "--benders_bound_strategy scaled_caps to have "
-                        "them validated automatically.",
-                        len(active), sorted(active)[:3],
-                    )
-                enlargements = 0
+        cap_limited = False
+        if converged and pj_initialization_complete and artificial_cap_count(planning_problem):
+            uncapped_ub, reason = _uncapped_master_upper_bound(
+                planning_problem, optimiser
+            )
+            if uncapped_ub is None:
+                logger.warning("Cannot certify the uncapped master: %s.", reason)
+                UB = math.inf
+                cap_limited = True
             else:
-                def _resolve_master():
-                    sol, obj, _ = solve_planning_problem(
-                        planning_problem,
-                        planning_variable_names,
-                        optimiser,
-                        required_variables=required_planning_variable_names,
-                    )
-                    return sol, obj
-
-                n_active_before = len(active_artificial_caps(
-                    planning_problem, unst_planning_sol.values
-                ))
-                (
-                    unst_planning_sol, UB_validated, enlargements,
-                    cap_changed, cap_valid,
-                ) = validate_artificial_caps(
-                    planning_problem, _resolve_master, unst_planning_sol,
-                    UB_new, cap_factor, conv_tol,
+                UB = uncapped_ub
+                converged, gap, absolute_gap = _convergence_gaps(
+                    UB, LB, conv_tol, abs_gap_tol
                 )
-                if enlargements:
-                    print(
-                        "Benders cap validation: %d artificial bound(s) "
-                        "were active at the master optimum; %d "
-                        "enlargement(s) of x%g; master bound %s (%.6g -> "
-                        "%.6g)%s." % (
-                            n_active_before, enlargements, cap_factor,
-                            "rose" if cap_changed else "unchanged",
-                            UB_new, UB_validated,
-                            "" if cap_valid else "; STILL ACTIVE after the "
-                            "maximum number of enlargements",
-                        )
-                    )
-                    if not cap_valid:
-                        logger.warning(
-                            "Artificial caps are still active after %d "
-                            "enlargements; the master may be unbounded in "
-                            "those directions.", enlargements,
-                        )
-                    # Bounds from smaller boxes are not bounds of the
-                    # enlarged master unless the value did not rise.
-                    UB = UB_validated if cap_changed else min(UB, UB_validated)
-                    if UB != math.inf and LB != -math.inf:
-                        gap = abs(UB - LB) / max(abs(UB), 1e-10)
-                        absolute_gap = abs(UB - LB)
-                    converged = (
-                        gap <= conv_tol
-                        and LB <= UB + conv_tol * abs(UB)
-                    )
-                    # The next trial point is the new master optimum.
-                    planning_sol = deepcopy(unst_planning_sol)
-            if (
-                converged
-                and bound_strategy == "scaled_caps"
-                and not use_pj_initialization
-            ):
-                # The recourse lower bounds were computed inside the caps
-                # the workers were given. They are only trustworthy if they
-                # do not shape the final master optimum.
-                at_theta_bound = [
-                    key for key, lower in recourse_cost_lower_bounds.items()
-                    if planning_problem.vTHETA[key].value is not None
-                    and planning_problem.vTHETA[key].value
-                    <= float(lower) / BENDERS_THETA_SCALE
-                    + 1e-9 * max(1.0, abs(float(lower)) / BENDERS_THETA_SCALE)
-                ]
-                if at_theta_bound:
+                cap_limited = not converged
+                if cap_limited:
                     logger.warning(
-                        "%d recourse cost lower bound(s) are active at the "
-                        "final master optimum (for example %s). They were "
-                        "derived inside the scaled caps and are not "
-                        "validated beyond them.",
-                        len(at_theta_bound), at_theta_bound[:2],
+                        "The uncapped master bound %.12g does not meet the "
+                        "requested gap; the capped solution is not certified.",
+                        UB,
                     )
-            if enlargements and not converged:
-                print(
-                    "Benders cap validation: the enlarged master raised the "
-                    "upper bound to %.6g (gap %.3e); continuing." % (UB, gap)
-                )
-            elif enlargements:
-                print(
-                    "Benders cap validation: converged on the enlarged "
-                    "master (gap %.3e)." % gap
+            if cap_limited:
+                converged, gap, absolute_gap = _convergence_gaps(
+                    UB, LB, conv_tol, abs_gap_tol
                 )
 
         LB_hist.append(LB)
@@ -1625,6 +1557,9 @@ def benders(
         # Termination Condition
         # ---------------------------------------------------------
 
+        if cap_limited:
+            term_status = "CAP_LIMIT"
+            break
         if converged:
 
             if (
@@ -1653,18 +1588,10 @@ def benders(
                     len(fractional),
                     fractional[:10],
                 )
-                if not fractional:
-                    # The relaxed optimum is already integer feasible, and
-                    # workers have evaluated it, so it is optimal for the
-                    # integer master as well.
-                    term_status = "OPTIMAL"
-                    break
-
-                for v in integer_vars:
-                    v.domain = Integers
-
-                for v in binary_vars:
-                    v.domain = Binary
+                for v, domain, lower, upper in original_discrete_domains:
+                    v.domain = domain
+                    v.setlb(lower)
+                    v.setub(upper)
 
                 # The relaxed-phase incumbent belongs to a different
                 # feasible region and is not an LB for the integer model.
@@ -1706,7 +1633,7 @@ def benders(
                 "iterations; this is numerical noise floor, stopping.",
                 gap, setup.get("StallIter", 20),
             )
-            term_status = "OPTIMAL"
+            term_status = "STALLED"
             break
         elif cpu_time[-1] >= max_cpu:
             term_status = "TIMELIMIT"
@@ -1785,6 +1712,14 @@ def benders(
     # in the workers because they hold the (large) operational instances.
     # ---------------------------------------------------------------------
     final_export_status = {}
+    if master_discrete_method == "pj_relax" and not master_integrality_restored:
+        # A relaxed-phase point is useful for driving restoration, but is not
+        # an incumbent of the original mixed-integer model.
+        planning_sol_best = None
+        subop_sol_best = None
+        LB = -math.inf
+        LB_hist[-1] = LB
+        gap_hist[-1] = math.inf
     print(
         "Benders terminated: status={} after {} master solve(s), "
         "elapsed {:.0f} s, relative gap {:.3e}, LB {:.6g}, UB {:.6g}.".format(
@@ -1792,7 +1727,9 @@ def benders(
             gap_hist[-1] if gap_hist else math.nan, LB, UB,
         )
     )
-    if getattr(parsed_arguments, "benders_skip_final_export", False):
+    if workers_terminated:
+        logger.warning("Skipping final export because Benders workers timed out.")
+    elif getattr(parsed_arguments, "benders_skip_final_export", False):
         pass
     elif planning_sol_best is None:
         logger.warning(
@@ -1820,12 +1757,11 @@ def benders(
                 )
 
     # Stop all workers
-    for key in workers:
-        input_queues[key].put("STOP")
-
-    # Wait for all workers to finish
-    for key in workers:
-        workers[key].join()
+    if not workers_terminated:
+        for key in workers:
+            input_queues[key].put("STOP")
+        for key in workers:
+            workers[key].join()
 
     if planning_sol_best is not None and subop_sol_best is not None:
         for name, incumbent_value in planning_sol_best.values.items():
@@ -1852,6 +1788,9 @@ def benders(
         "OPTIMAL": TerminationCondition.optimal,
         "TIMELIMIT": TerminationCondition.maxTimeLimit,
         "MAXITER": TerminationCondition.maxIterations,
+        "STALLED": TerminationCondition.other,
+        "CAP_LIMIT": TerminationCondition.other,
+        "INTEGER_RECOURSE": TerminationCondition.other,
     }.get(
         term_status,
         planning_results.solver.termination_condition,
@@ -3501,16 +3440,33 @@ def compute_linking_variable_bounds(
     if no_lower_bound:
         skip_set = set(no_lower_bound)
         candidates = [(n, v) for n, v in candidates if n not in skip_set]
-        logger.warning(
-            "%d linking variable(s) have no finite lower bound and get no "
-            "recourse bounds (for example %s).",
-            len(no_lower_bound),
-            no_lower_bound[:3],
-        )
+        signed_transfers = [
+            name for name in no_lower_bound
+            if is_signed_performance_standard_allocation(name)
+        ]
+        missing_physical_bounds = [
+            name for name in no_lower_bound
+            if not is_signed_performance_standard_allocation(name)
+        ]
+        if signed_transfers:
+            logger.info(
+                "%d signed performance-standard allocations retain free "
+                "bounds; they transfer emissions budgets, not capacity. "
+                "The recourse-bound LP relaxes their master coupling; actual "
+                "trials impose the master allocation values.",
+                len(signed_transfers),
+            )
+        if missing_physical_bounds:
+            logger.warning(
+                "%d linking variable(s) have no finite lower bound and get no "
+                "recourse bounds (for example %s).",
+                len(missing_physical_bounds),
+                missing_physical_bounds[:3],
+            )
         print(
-            "Benders: %d linking variable(s) have no finite lower bound and "
-            "are skipped without solves (for example %s)."
-            % (len(no_lower_bound), no_lower_bound[:2])
+            "Benders: %d signed performance-standard transfers left free; "
+            "%d other linking variables lack lower bounds."
+            % (len(signed_transfers), len(missing_physical_bounds))
         )
 
     # -----------------------------------------------------------------
@@ -3945,16 +3901,11 @@ def obbt_upper_bound(
         ):
             if var.is_binary() or var.is_integer():
 
-                original_domain = var.domain
-
-                if var.is_binary():
-                    var.domain = pyo.UnitInterval
-                else:
-                    var.domain = pyo.Reals
-
-                integer_vars.append(
-                    (var, original_domain)
-                )
+                original_domain, lower, upper = var.domain, var.lb, var.ub
+                var.domain = pyo.Reals
+                var.setlb(lower)
+                var.setub(upper)
+                integer_vars.append((var, original_domain, lower, upper))
 
         # -----------------------------------------------------
         # Solve relaxed OBBT problem.
@@ -3972,9 +3923,17 @@ def obbt_upper_bound(
         if termination != TerminationCondition.optimal:
             return None
 
-        ub = pyo.value(target_var)
-
-        return ub
+        try:
+            return max(
+                float(pyo.value(target_var)),
+                solver_maximization_upper_bound(results),
+            )
+        except (AttributeError, ValueError):
+            logger.warning(
+                "OBBT solver returned incomplete bounds for %s; "
+                "using the configured fallback.", target_var.name,
+            )
+            return None
 
     finally:
 
@@ -3989,8 +3948,10 @@ def obbt_upper_bound(
         # Restore original integer/binary domains.
         # -----------------------------------------------------
 
-        for var, original_domain in integer_vars:
+        for var, original_domain, lower, upper in integer_vars:
             var.domain = original_domain
+            var.setlb(lower)
+            var.setub(upper)
 
 def _capacity_constraint_index(planning_problem):
     """

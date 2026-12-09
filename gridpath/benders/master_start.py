@@ -268,6 +268,14 @@ def _has_no_finite_lower_bound(var):
     return not math.isfinite(float(pyo.value(domain_lb)))
 
 
+class _ActiveCaps(dict):
+    """Keep the legacy name-keyed mapping while retaining overlapping sides."""
+
+    def __init__(self):
+        super().__init__()
+        self.extra_sides = []
+
+
 def active_artificial_caps(instance, values):
     """Artificial bounds that the solution ``values`` sits on.
 
@@ -275,7 +283,7 @@ def active_artificial_caps(instance, values):
     (not a stabilised trial point) answers the question "is the cap binding".
     """
     reg = _registry(instance)
-    active = {}
+    active = _ActiveCaps()
     for name, cap in reg["ub"].items():
         val = values.get(name)
         if val is not None and val >= cap - ACTIVE_CAP_REL_TOL * max(1.0, abs(cap)):
@@ -283,15 +291,23 @@ def active_artificial_caps(instance, values):
     for name, cap in reg["lb"].items():
         val = values.get(name)
         if val is not None and val <= cap + ACTIVE_CAP_REL_TOL * max(1.0, abs(cap)):
+            if name in active:
+                active.extra_sides.append((name, active[name]))
             active[name] = ("lb", cap)
     return active
 
 
 def enlarge_artificial_caps(instance, active, factor):
     """Multiply the active caps by ``factor``; return {name: new cap}."""
+    if active and getattr(instance, "_benders_caps_frozen", False):
+        raise RuntimeError(
+            "Artificial caps are frozen; enlarging them would invalidate "
+            "recourse bounds and existing big-M cuts."
+        )
     reg = _registry(instance)
     new_caps = {}
-    for name, (side, cap) in active.items():
+    bounds = list(active.items()) + getattr(active, "extra_sides", [])
+    for name, (side, cap) in bounds:
         var = instance.find_component(name)
         if var is None:
             continue
@@ -302,41 +318,69 @@ def enlarge_artificial_caps(instance, active, factor):
             var.setlb(new_cap)
         reg[side][name] = new_cap
         new_caps[name] = new_cap
+    if new_caps:
+        # Derived bounds for other variables can also depend on these caps.
+        for attr in (
+            "_benders_variable_bounds",
+            "_benders_persisted_bounds",
+            "_benders_fbbt_ub",
+            "_benders_scaled_caps",
+        ):
+            cache = getattr(instance, attr, None)
+            if cache is not None:
+                cache.clear()
     return new_caps
 
 
-def validate_artificial_caps(instance, solve, solution, master_obj, factor,
-                             rel_tol, max_rounds=MAX_CAP_ENLARGEMENTS):
-    """Check that the artificial caps did not shape the master optimum.
+def enlarge_all_artificial_caps(instance, factor):
+    """Enlarge every registered side and return the number of bounds."""
+    reg = _registry(instance)
+    count = 0
+    for side in ("ub", "lb"):
+        caps = {name: (side, cap) for name, cap in reg[side].items()}
+        count += len(enlarge_artificial_caps(instance, caps, factor))
+    return count
 
-    ``solve()`` re-solves the master and returns (solution, master_obj).
 
-    The master is a concave maximisation over a convex set.  If no cap is
-    active at its optimum, that optimum is optimal without the caps.  If some
-    are active, enlarge them and re-solve: if the optimal value does not rise,
-    the caps were not binding (an at-bound value with no benefit, as for a
-    variable the objective ignores); if it rises, repeat from the new optimum.
-    In both cases the argument is exact, not heuristic: a better point outside
-    the enlarged box would, by concavity along the segment from the optimum,
-    imply a better point inside it.
+def solve_with_infeasibility_retry(optimiser, instance):
+    """Solve; if MOSEK reports infeasible, re-check with presolve-free simplex.
 
-    Returns (solution, master_obj, rounds, changed, validated).
+    The projection is feasible whenever the master is, so an infeasibility
+    certificate from the interior-point method without crossover (which has
+    no basis to polish) is usually numerical, not real. The unchanged model is
+    re-solved before any caps are enlarged or a seed is abandoned. Solver
+    options and the interior-point flag are restored afterwards.
     """
-    rounds = 0
-    changed = False
-    while True:
-        active = active_artificial_caps(instance, solution.values)
-        if not active:
-            return solution, master_obj, rounds, changed, True
-        if rounds >= max_rounds:
-            return solution, master_obj, rounds, changed, False
-        enlarge_artificial_caps(instance, active, factor)
-        rounds += 1
-        new_solution, new_obj = solve()
-        if new_obj <= master_obj + rel_tol * max(1.0, abs(master_obj)):
-            return new_solution, new_obj, rounds, changed, True
-        changed = True
-        solution, master_obj = new_solution, new_obj
+    results = optimiser.solve(instance, tee=False)
+    if (
+        results.solver.termination_condition != TerminationCondition.infeasible
+        or not str(getattr(optimiser, "name", "")).lower().startswith("mosek")
+        or not hasattr(optimiser, "options")
+    ):
+        return results
+
+    attempt = {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+    }
+    saved = {name: optimiser.options[name] for name in attempt if name in optimiser.options}
+    interior_point = getattr(optimiser, "_benders_interior_point", False)
+    try:
+        logger.warning(
+            "Master-type LP reported infeasible; re-solving the unchanged "
+            "model with presolve-free primal simplex to rule out numerics."
+        )
+        optimiser.options.update(attempt)
+        optimiser._benders_interior_point = False
+        retry = optimiser.solve(instance, tee=False)
+    finally:
+        for name in attempt:
+            if name in saved:
+                optimiser.options[name] = saved[name]
+            elif name in optimiser.options:
+                del optimiser.options[name]
+        optimiser._benders_interior_point = interior_point
+    return retry
 
 
 # ---------------------------------------------------------------------------
@@ -546,7 +590,7 @@ def project_onto_master(instance, optimiser, targets, share_groups=None,
         objective.set_value(sum(terms))
         objective.sense = pyo.minimize
 
-        results = optimiser.solve(instance, tee=False)
+        results = solve_with_infeasibility_retry(optimiser, instance)
         term = results.solver.termination_condition
         # The artificial caps may be too small for a requirement of the master
         # (solve_planning_problem enlarges them before giving up; the seed
@@ -557,20 +601,20 @@ def project_onto_master(instance, optimiser, targets, share_groups=None,
             and enlarged < MAX_CAP_ENLARGEMENTS
         ):
             reg = _registry(instance)
-            everything = {
-                **{n: ("ub", c) for n, c in reg["ub"].items()},
-                **{n: ("lb", c) for n, c in reg["lb"].items()},
-            }
-            if not everything:
+            if not (reg["ub"] or reg["lb"]):
                 break
-            enlarge_artificial_caps(instance, everything, cap_factor)
+            if getattr(instance, "_benders_caps_frozen", False):
+                return {}, (
+                    "projection LP infeasible and artificial caps are frozen"
+                )
+            n_enlarged = enlarge_all_artificial_caps(instance, cap_factor)
             enlarged += 1
             print(
                 "Seed projection infeasible inside the artificial caps; "
                 "enlarged %d bound(s) x%g (attempt %d)."
-                % (len(everything), cap_factor, enlarged)
+                % (n_enlarged, cap_factor, enlarged)
             )
-            results = optimiser.solve(instance, tee=False)
+            results = solve_with_infeasibility_retry(optimiser, instance)
             term = results.solver.termination_condition
         if term != TerminationCondition.optimal:
             return {}, "projection LP ended with %s" % term

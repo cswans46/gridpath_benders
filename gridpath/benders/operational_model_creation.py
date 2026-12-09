@@ -1,16 +1,17 @@
 from pyomo.environ import AbstractModel
 from pyomo.core.expr.visitor import identify_variables,identify_components
-import logging
 from pyomo.environ import Expression, Param,Set,Var
 from pyomo.core.expr.visitor import identify_variables, identify_components
+from functools import lru_cache
 import os
 from pyomo.common.collections import ComponentSet
 import csv
+from db.common_functions import connect_to_database
+from gridpath.auxiliary.db_interface import get_scenario_id_and_name
+from gridpath.auxiliary.scenario_chars import SubScenarios
 from gridpath.benders.soc_allocation import (
     stor_soc_allocation_targets,
 )
-
-logger = logging.getLogger(__name__)
 
 def define_linking_vars(m):
 
@@ -195,30 +196,120 @@ def create_operational_problem_benders(
         loaded_modules["Operational"],
     )
 
-    _warn_unallocated_policy_constraints(instance)
+    _reject_unsupported_month_hour_policy_decomposition(
+        instance, parsed_arguments, key.stage
+    )
 
     return instance
 
 
-def _warn_unallocated_policy_constraints(instance):
-    """
-    Annual generic-policy requirements are allocated by the master
-    (GENERIC_POLICY_ALLOCATION). Month-hour requirements are not yet: each
-    subproblem still enforces the full requirement against its own
-    contributions, which is too restrictive.
-    """
+@lru_cache(maxsize=32)
+def _cached_subproblems_by_period(
+    db_path, scenario_id, scenario_name, stage_id, periods
+):
+    """Load required period mappings once per process and scenario stage."""
+    conn = connect_to_database(db_path=db_path)
     try:
-        mh = getattr(instance, "Policy_Month_Hour_Requirement_Constraint", None)
-        if mh is not None and len(mh) > 0:
-            logger.warning(
-                "Generic-policy month-hour requirements (%d rows) have no "
-                "Benders allocation and are enforced in full in every "
-                "subproblem. Allow violation for these policies or expect "
-                "infeasible subproblems.",
-                len(mh),
+        c = conn.cursor()
+        resolved_scenario_id, _ = get_scenario_id_and_name(
+            scenario_id_arg=scenario_id,
+            scenario_name_arg=scenario_name,
+            c=c,
+            script="get_scenario_inputs",
+        )
+        subscenarios = SubScenarios(conn=conn, scenario_id=resolved_scenario_id)
+        period_placeholders = ", ".join("?" for _ in periods)
+        rows = c.execute(
+            f"""
+            SELECT period, subproblem_id
+            FROM inputs_temporal
+            WHERE temporal_scenario_id = ?
+              AND stage_id = ?
+              AND spinup_or_lookahead = 0
+              AND period IN ({period_placeholders})
+            GROUP BY period, subproblem_id
+            """,
+            (
+                subscenarios.TEMPORAL_SCENARIO_ID,
+                stage_id,
+                *periods,
+            ),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    subproblems_by_period = {}
+    for period, subproblem_id in rows:
+        subproblems_by_period.setdefault(int(period), set()).add(
+            str(subproblem_id)
+        )
+    return tuple(
+        (period, tuple(sorted(subproblems)))
+        for period, subproblems in sorted(subproblems_by_period.items())
+    )
+
+
+def _get_subproblems_by_period(parsed_arguments, stage, periods):
+    stage_id = int(1 if stage == "" else stage)
+    periods = tuple(sorted({int(period) for period in periods}))
+    if not periods:
+        return {}
+    return dict(
+        _cached_subproblems_by_period(
+            str(parsed_arguments.database),
+            parsed_arguments.scenario_id,
+            parsed_arguments.scenario,
+            stage_id,
+            periods,
+        )
+    )
+
+
+def _reject_unsupported_month_hour_policy_decomposition(
+    instance, parsed_arguments, stage
+):
+    """Reject multi-subproblem month-hour policies that lack exact allocation."""
+    constraints = getattr(
+        instance, "Policy_Month_Hour_Requirement_Constraint", None
+    )
+    if constraints is None or len(constraints) == 0:
+        return
+
+    # benders_policy_constraint is loaded into the investment model, not the
+    # operational model. Query the shared temporal mapping instead of relying
+    # on SUBPROBLEMS_BY_PERIOD being present on this model. Weather, hydro,
+    # and availability iterations reuse this temporal mapping; they are
+    # separate operating cases, not additional pieces of a period.
+    periods = {int(period) for _, _, period, _, _ in constraints}
+    subproblems_by_period = _get_subproblems_by_period(
+        parsed_arguments, stage, periods
+    )
+
+    unsupported_periods = set()
+    for _, _, period, _, _ in constraints:
+        try:
+            subproblems = subproblems_by_period[int(period)]
+        except KeyError:
+            raise ValueError(
+                "Cannot safely use Benders with generic-policy month-hour "
+                f"requirements in period {period}: the operational "
+                "subproblem mapping contains no entry for that period."
             )
-    except Exception:  # diagnostic only
-        pass
+        if len(subproblems) > 1:
+            unsupported_periods.add(period)
+
+    if unsupported_periods:
+        periods = ", ".join(sorted(map(str, unsupported_periods)))
+        raise ValueError(
+            "Benders is not supported for generic-policy month-hour "
+            f"requirements spanning multiple operational subproblems "
+            f"(periods: {periods}). These requirements are currently "
+            "enforced in full in each subproblem; month-hour contributions "
+            "can include period-level capacity-based terms, and shortage "
+            "penalties are period-wide, so splitting the target without "
+            "decomposing both would change the model. Run this case without "
+            "Benders."
+        )
 
 
 def _get_carbon_cap_zone_periods(

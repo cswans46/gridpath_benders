@@ -779,6 +779,18 @@ def run_optimization_for_subproblem_stage_benders(
         gc.collect()
         return None
 
+    lengths = {
+        len(weather_iteration_directory),
+        len(hydro_iteration_directory),
+        len(availability_iteration_directory),
+        len(subproblem_directory),
+    }
+    if len(lengths) != 1 or 0 in lengths:
+        raise ValueError(
+            "Benders weather, hydro, availability, and subproblem lists "
+            "must be nonempty parallel lists of equal length."
+        )
+
     # Logging: one log (and timing summary) at the scenario root for the
     # planning problem and the Benders loop
     logger = None
@@ -905,6 +917,8 @@ def run_optimization_for_subproblem_stage_benders(
                     subproblem=subproblem,
                     stage=stage_directory,
                 )
+                if key in benders_subproblems:
+                    raise ValueError(f"Duplicate Benders subproblem key: {key}")
                 benders_subproblems[key] = key
 
             solved_instance, results = solve_problem(

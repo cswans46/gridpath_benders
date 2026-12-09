@@ -18,6 +18,22 @@ from gridpath.benders.planning import (
 
 
 class TestBendersSolveContext(unittest.TestCase):
+    def test_rejects_mismatched_parallel_lists(self):
+        parsed_arguments = run_scenario.parse_arguments(
+            ["--scenario", "irrelevant", "--benders", "1", "--quiet"]
+        )
+        with self.assertRaisesRegex(ValueError, "parallel lists"):
+            run_scenario.run_optimization_for_subproblem_stage_benders(
+                scenario_directory="irrelevant",
+                weather_iteration_directory=["1", "2"],
+                hydro_iteration_directory=["1"],
+                availability_iteration_directory=["1", "1"],
+                subproblem_directory=["1", "2"],
+                stage_directory="1",
+                multi_stage=False,
+                parsed_arguments=parsed_arguments,
+            )
+
     def test_stage_forwards_subproblems_and_context_to_solve(self):
         for multi_stage in (False, True):
             with self.subTest(multi_stage=multi_stage):
@@ -50,8 +66,7 @@ class TestBendersSolveContext(unittest.TestCase):
                 subproblem=subproblem,
                 stage="1",
             )
-            for weather in ("1", "2")
-            for subproblem in ("1", "2")
+            for weather, subproblem in (("1", "1"), ("2", "2"))
         }
 
         def solve(
@@ -76,8 +91,8 @@ class TestBendersSolveContext(unittest.TestCase):
             run_scenario.run_optimization_for_subproblem_stage_benders(
                 scenario_directory=scenario_directory,
                 weather_iteration_directory=["1", "2"],
-                hydro_iteration_directory=["1"],
-                availability_iteration_directory=["1"],
+                hydro_iteration_directory=["1", "1"],
+                availability_iteration_directory=["1", "1"],
                 subproblem_directory=["1", "2"],
                 stage_directory="1",
                 multi_stage=multi_stage,

@@ -9,9 +9,49 @@ import pyomo.environ as pyo
 from pyomo.repn.standard_repn import generate_standard_repn
 
 RESTORATION_OBJECTIVE_SCALE = 1e6
-PRIMAL_TOLERANCE = 1e-7
-CERTIFICATE_TOLERANCE = 1e-8
+# Relative to row/bound magnitude. 1e-7/1e-8 rejected ordinary solver output
+# (1.9e-6 to 3.8e-6 on rows with right-hand sides near 1e9) and sent 27 of 72
+# workers into the memory-hungry Pyomo fallback.
+PRIMAL_TOLERANCE = 1e-5
+CERTIFICATE_TOLERANCE = 1e-6
 ZERO_SLACK_TOLERANCE = 1e-9
+BORDERLINE_PENALTY = 1e4
+BORDERLINE_TOLERANCE = 1e-5
+
+
+class _CloneFailureRecorder(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.failures = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if "Unable to clone" in message:
+            self.failures.append(message.replace("\n", " "))
+
+
+def _complete_clone(model):
+    """``model.clone()`` that refuses a silently degraded copy.
+
+    When copying a field raises (typically MemoryError or RecursionError),
+    Pyomo only logs "Unable to clone Pyomo component attribute" and sets the
+    field to None, leaving expressions without arguments. Phase I and the
+    retry solve would then run on a different model. Raise MemoryError so the
+    worker's fallback retry (free memory, wait, repeat) handles it.
+    """
+    recorder = _CloneFailureRecorder()
+    pyomo_logger = logging.getLogger("pyomo")
+    pyomo_logger.addHandler(recorder)
+    try:
+        clone = model.clone()
+    finally:
+        pyomo_logger.removeHandler(recorder)
+    if recorder.failures:
+        raise MemoryError(
+            "Pyomo clone was incomplete (%d uncopyable field(s); first: %s)"
+            % (len(recorder.failures), recorder.failures[0])
+        )
+    return clone
 
 
 def _finite(value, name):
@@ -218,7 +258,7 @@ def solve_original(model, solver):
     for algorithm in ("primal_simplex", "interior_point"):
         # Release the previous attempt's clone before allocating another.
         clone = None
-        clone = model.clone()
+        clone = _complete_clone(model)
         prepare_lp_for_duals(
             clone,
             present_linking_vars=getattr(clone, "BendersLinkingConstraintMap", {}),
@@ -245,6 +285,67 @@ def solve_original(model, solver):
     raise RuntimeError(f"Original operational LP retry was inconclusive: {failures}")
 
 
+def _borderline_cut(
+    clone, solver, algorithm, scales, active_names, point, slack, subproblem_key,
+):
+    """Penalised optimality cut for a numerically borderline-infeasible LP.
+
+    Minimises cost + M * slack over the elastic clone. For every x its value
+    P(x) is at most the true recourse cost Q(x) (take s = 0 where Q is finite),
+    and P is convex in x, so ``theta >= P(x0) + lambda (x - x0)`` is a valid
+    cut for any M >= 0. The result is flagged with an elastic violation so it
+    can never become an incumbent.
+    """
+    from gridpath.benders.subproblems import (
+        BENDERS_RECOURSE_OBJECTIVE_SCALE,
+        _solve_with_lp_optimizer,
+    )
+
+    scale = BENDERS_RECOURSE_OBJECTIVE_SCALE
+    clone.feasibility_obj.deactivate()
+    clone.borderline_obj = pyo.Objective(
+        expr=-clone.OP_NPV.expr / scale + BORDERLINE_PENALTY * clone.slack_max
+    )
+    clone.dual.clear()
+    results = _solve_with_lp_optimizer(clone, solver, algorithm, _options(solver))
+    if results.solver.termination_condition != pyo.TerminationCondition.optimal:
+        raise ValueError(
+            "Borderline penalised LP ended with "
+            f"{results.solver.termination_condition}"
+        )
+    violations = primal_violations(clone, BORDERLINE_TOLERANCE)
+    if violations:
+        raise ValueError(f"Borderline penalised LP failed validation: {violations[:3]}")
+    value = _finite(clone.borderline_obj, "borderline objective") * scale
+    violation = _finite(clone.slack_max, "borderline slack")
+    lambdas = {}
+    for name in active_names:
+        row = clone.BendersLinkingConstraintMap.get(name)
+        if row is None:
+            raise ValueError(f"Missing borderline linking row for {name}")
+        lambdas[name] = (
+            _finite(clone.dual.get(row), f"linking dual for {name}")
+            / scales[row.name]
+            * scale
+        )
+    logging.getLogger(__name__).warning(
+        "Strict LP for %s is infeasible but within %.3g of feasible; using a "
+        "penalised cut and excluding this plan as an incumbent.",
+        subproblem_key, max(violation, slack),
+    )
+    return {
+        "feasible": True,
+        "op_cost": value,
+        "cut_cost": value,
+        "benders_lambda": dict(lambdas),
+        "continuous_lambda": dict(lambdas),
+        "continuous_point": point,
+        "theta_coeff": 1.0,
+        "elastic_violation": max(violation, slack, 10 * BORDERLINE_TOLERANCE),
+        "borderline_restoration": True,
+    }
+
+
 def restore(model, solver, active_names, point, subproblem_key):
     """Return a validated Phase-I feasibility cut, without changing the model."""
     from gridpath.benders.subproblems import (
@@ -257,7 +358,7 @@ def restore(model, solver, active_names, point, subproblem_key):
     for algorithm in ("primal_simplex", "interior_point"):
         # Release the previous attempt's clone before allocating another.
         clone = None
-        clone = model.clone()
+        clone = _complete_clone(model)
         prepare_lp_for_duals(
             clone,
             present_linking_vars=getattr(clone, "BendersLinkingConstraintMap", {}),
@@ -286,8 +387,13 @@ def restore(model, solver, active_names, point, subproblem_key):
                     retry = solve_original(model, solver)
                     if retry is not None:
                         return retry
-                    raise ValueError(
-                        f"Near-zero Phase I but original LP is infeasible; slack={slack}"
+                    # The elastic model is feasible with ~zero violation, yet
+                    # the strict LP is declared infeasible: a numerical
+                    # borderline, not a feasibility cut. Return a valid
+                    # penalised optimality cut instead of killing the worker.
+                    return _borderline_cut(
+                        clone, solver, algorithm, scales, active_names,
+                        point, slack, subproblem_key,
                     )
                 lambdas = {}
                 for name in active_names:

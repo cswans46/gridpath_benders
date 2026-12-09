@@ -2,6 +2,13 @@
 
 Nov 17, 2026 · @Carl
 
+> **Maintenance note:** Sections 15.5 and earlier patch notes describe historical
+> runs and are not guarantees about the current implementation. The safeguards
+> and limitations in sections 6, 9, and 13 take precedence. **Section 17 is the
+> complete change log of the December 2026 audit and its follow-up repairs**,
+> including every behavioural change, new environment variable, tolerance and
+> test. Where an earlier section disagrees with it, section 17 is current.
+
 ## 1. Overview and scope
 
 This implementation solves GridPath's capacity-expansion (investment) problem by Benders decomposition: a **planning (master) problem** chooses investments, and one **operational subproblem** per weather/hydro/availability/horizon key prices the operating cost of those investments and returns cuts. When GridPath is linked with NextGrid, we maximise the net present value (NPV) of total system profits, so the master objective is an upper bound (UB) and the best complete plan (the investment problem for which all operational subproblems have been evaluated) is a lower bound (LB).
@@ -207,7 +214,17 @@ $$
 
 Here \(\pi_i\) is the solver's dual on row i (`process_subproblem_solution`, `subproblems.py:1458`). The sign flip converts a maximised NPV sensitivity into a cost sensitivity. Before a solution is accepted, `primal_violations` checks rows, bounds, linking equalities and integrality at \(10^{-7}\). On a violation `solve_original` retries with primal simplex, then interior point, on row-scaled clones.
 
-**Which duals are used.** In the Pecci–Jenkins relaxed phase (section 6) all present linking variables are active. Afterwards only the *continuous* linking variables are, and binary or integer ones are handled by state-conditioned cuts.
+For optimality cuts, `cut_cost` uses the dual-side NPV bound, conservatively
+compared with the primal NPV, while `op_cost` is the actual primal cost used
+for feasible incumbent evaluation. Solver-reported objective bounds must be
+finite; an unavailable bound is an error rather than an invented certificate.
+Master upper bounds likewise use the solver's bound, not merely the loaded
+MIP incumbent objective. Numerical primal/dual feasibility remains subject to
+the selected solver's tolerances.
+
+**Which duals are used.** All present linking variables, including relaxed
+discrete linking variables, are active for global LP cuts in every phase.
+MIP incumbent evaluations are separate and do not produce cuts.
 
 **Result returned to the master** (one dict per subproblem per iteration):
 
@@ -215,11 +232,11 @@ Here \(\pi_i\) is the solver's dual on row i (`process_subproblem_solution`, `su
 | --- | --- |
 | `feasible` | True if the LP solved to optimality (or the restoration retry showed feasibility) |
 | `op_cost` | \(Q_w(\bar{x})\) in dollars |
+| `cut_cost` | Conservative dual-side LP cut intercept in dollars |
 | `benders_lambda`, `continuous_lambda` | \(\lambda\) for the active linking variables (identical as written) |
 | `continuous_point` | \(\bar{x}\) for those variables |
 | `theta_coeff` | 1.0 for an optimality cut, 0.0 for a feasibility cut |
-| `master_discrete_state` | Master binary and integer values, in the discrete phases only |
-| `operational_discrete_state` | Operational integer values \(z^*\), with `fixed_z` only |
+| `master_discrete_state`, `operational_discrete_state` | Not used for cuts by the current driver |
 | `is_mip`, `operational_mip_variables` | Whether non-linking discrete variables existed, and their names |
 
 **Infeasible subproblems and restoration.** If the LP is not optimal, `restoration.restore` solves a Phase-I problem on a clone. `add_slacks_to_subproblem` (`subproblems.py:151-292`) relaxes every active row with a finite bound, except the linking equalities, by a multiple of one shared variable \(s_{\max}\geq0\), and moves variable bounds into rows so they can be relaxed too. Each row's multiple is its own scale `_constraint_scale`, so a unit of \(s_{\max}\) is comparable across rows:
@@ -234,6 +251,10 @@ where \(\sigma_r\) is the row scale. The solver runs primal simplex, then interi
 Restoration raises `NotImplementedError` if a non-linking integer variable is still unfixed, because LP duals would then give an invalid feasibility cut.
 
 ## 5. Cuts
+
+The state-conditioned constructions described below are retained as historical
+implementation details. The current driver uses only globally valid LP
+relaxation cuts, as described in section 6.
 
 All cuts are lower bounds on \(\vartheta_w\), written in units of S. They share one routine, `add_relaxed_benders_cut` (`algorithms.py:1788-1860`), which appends the cut to the global `BendersOptimalityCuts` list; the subproblem key enters only through `vTHETA[w]`.
 
@@ -307,32 +328,47 @@ Two kinds of integer variable exist, and the code treats them separately: **mast
 
 | Method | Behaviour |
 | --- | --- |
-| `pj_relax` | **Two phases.** (1) Relax integers to the reals and binaries to $[0, 1]$ (`algorithms.py:342-351`), run ordinary Benders until the gap closes. (2) Restore the domains, reset \(LB = -\infty\), clear the incumbent, re-solve the master as a MIP, and continue with state-conditioned cuts (section 5). If the relaxed optimum is already integral the run stops as optimal. |
-| `linearized` | Rewritten to `pj_relax` at `algorithms.py:280`, with `use_native_djc = False`, so state cuts use big-M rows. The separate `linearized_phase` code path is therefore never reached (inferred). |
-| `djc` | The master is a MIP from the first iteration and state cuts are native disjunctions. Requires native MOSEK; any other solver raises `ValueError` (`algorithms.py:429-434`). Optional seeding below. |
+| `pj_relax` | **Two phases.** Relax master integers, run ordinary Benders until the relaxed gap closes, then restore the original domains and effective bounds, clear the relaxed incumbent and re-solve the master. An integral-looking relaxed master point is not itself a certificate for the original problem. |
+| `linearized` | Uses the same two-phase master-domain treatment as `pj_relax`; the driver now uses global LP-relaxation cuts rather than state-conditioned big-M cuts. |
+| `djc` | The master is a MIP from the first iteration. The current driver uses global LP-relaxation cuts instead of native state-conditioned disjunctions, and retains the native MOSEK requirement. |
 | `none` | Plain Benders for continuous linking variables only. If discrete linking variables exist the code warns and falls back to `pj_relax`. |
 
-The `pj_relax` label is the code's own; the document uses it without claiming the source reference. In the relaxed phase the dual cuts include the (relaxed) discrete linking variables, so they are valid for fractional x and therefore for every integer x. That is why the first phase can use plain cuts.
-
-`use_native_djc` is true when the requested method is not `linearized` and the solver is native MOSEK. It sends states to `mosek_benders.add_benders_djc` instead of building big-M blocks.
-
-**DJC seeding.** Cuts are valid only in the state where they are generated, so an unvisited state is bounded only by the loose \(L_w\). With `DjcSeedStates` true and \(2^n \leq \texttt{DjcSeedMaxStates}\) (default 1024) binary linking variables, `benders()` builds one seed per joint binary state, with continuous linking variables set to zero, and evaluates each before the first master solve. Seeding is off by default and has no CLI flag; set it through `GRIDPATH_BENDERS_SETUP`.
+The dual cuts include relaxed discrete linking variables in every phase. This
+produces a valid global bound for the operational LP relaxation, including at
+integer master points. Former state-cut and DJC helpers remain in the code but
+are not used by the driver. `DjcSeedStates=true` is rejected: enumerating
+states by overwriting values did not guarantee feasibility of the master plan.
+Use a projected `SeedPlan` instead.
 
 ### Operational discrete methods
 
 `--benders_operational_discrete_method` selects how non-linking integers inside a subproblem are handled (CLI default `fixed_z`):
 
-- **`pj_relax`**: `prepare_lp_for_duals` relaxes non-linking binaries to $[0, 1]$ and integers to the reals, and the dual comes from the LP relaxation. The relaxed value is at most the MIP value (in NPV terms), so the cut is valid as an LP-relaxation cut but looser.
-- **`fixed_z`**: `solve_operational_mip_and_fix_z` solves the actual MIP with the linking equalities in place, checks that each integer is within \(10^{-8}\) of integral, fixes them at \(z^*\), and re-solves the LP to get duals. The cut is then conditional on \(z^*\), which is why `operational_discrete_state` is returned. `restore_lp_after_duals` and `restore_operational_discrete_variables` undo the changes because the instance is persistent. If the subproblem has no operational integers, it is solved directly.
+- **`fixed_z`** (default): each cut comes from the operational LP relaxation,
+  not a fixed-integer LP. Once master integrality is restored, each feasible
+  LP candidate with operational integers is separately evaluated as an
+  original MIP. Only a proven optimal, primal-validated MIP result contributes
+  to the incumbent. A proven infeasible MIP gives `INTEGER_RECOURSE`, not an
+  LP feasibility cut; unknown or nonoptimal solver statuses raise an error.
+- **`pj_relax`**: permitted when there are no operational integer variables.
+  If there are, the driver rejects this option instead of reporting the
+  relaxation as an optimal solution of the original mixed-integer model.
 
-During the master's relaxed phase the worker overrides the method to `pj_relax` (`subproblems.py:851-855`), because only the LP relaxation gives a globally valid cut there.
+The LP-relaxation cost is a lower bound on MIP cost, hence its cut is a valid
+upper-bound ingredient for the maximization master. Fixed-z helper routines
+remain for other uses but their dual cuts are not used in the Benders driver.
+At other x a different integer state can have lower cost:
 
 $$
 Q_w(x_L\mid z^*)\geq Q_w(\bar{x}_L\mid z^*)+\lambda^{\top}(x_L-\bar{x}_L)
 \qquad\text{(valid only for fixed }z^*\text{)}
 $$
 
-Inferred from the formulas, not stated in the code: at other x the MIP may choose a different z with lower cost, so a fixed-z cut can overestimate the true MIP cost. The resulting UB should then be treated as heuristic for subproblems that contain operational integers, while `pj_relax` keeps UB valid at the price of a looser bound.
+Consequently a fixed-z cut can overestimate the MIP cost and invalidate the
+master upper bound. Global LP cuts avoid that error, but they cannot close a
+nonzero integer-recourse gap or exclude every integer-only infeasibility.
+This is not a complete integer L-shaped algorithm: it can stop without an
+optimality certificate even when a solution exists.
 
 ## 7. Stabilisation (level sets)
 
@@ -468,7 +504,7 @@ $$
 
 The step numbering above is a condensed reading of the loop; the code splits some steps (for example discrete-state cut bookkeeping and the history appends) that are omitted here.
 
-**Discrete two-phase structure.** With `pj_relax` (the default master method) the loop first runs with the master integrality relaxed. When that phase ends, LB and the incumbent are reset, the master is re-solved as a MIP, and the loop continues with state-conditioned cuts (section 6). In the second phase the master is a MIP at every iteration.
+**Discrete two-phase structure.** With `pj_relax` the loop first uses relaxed master domains. When that phase ends, LB and the incumbent are reset, the master domains and their original bounds are restored, and the master is re-solved. Global LP cuts remain valid in both phases. If interrupted before restoration, the relaxed incumbent is not exported or reported as an original-problem lower bound.
 
 **Gap.**
 
@@ -480,14 +516,49 @@ $$
 
 | Status | Condition | Default |
 | --- | --- | --- |
-| Converged | \(gap\le\mathrm{ConvTol}\) and \(LB\le UB+\mathrm{ConvTol}\cdot |UB|\) | `ConvTol = 1e-10` |
-| Stalled | gap improves by less than StallGap over StallIter iterations | 20 iterations, 1e-6 |
-| Time limit | wall-clock time exceeds MaxCpuTime | 3600 s |
-| Max iterations | \(k\) reaches MaxIter | 200 |
+| `OPTIMAL` | Both relative gap and absolute gap satisfy their tolerances, bound ordering is consistent, and any artificial caps are certified | `ConvTol = 1e-10`, `AbsGapTol = 1e-4` |
+| `STALLED` | A small gap stops improving over the stall window; **not optimal** | 20 iterations, 1e-6 |
+| `CAP_LIMIT` | The capped result converged but the uncapped relaxation cannot certify it; **not optimal** | — |
+| `INTEGER_RECOURSE` | An operational MIP is infeasible at a candidate that was feasible for its LP relaxation; **not optimal** | — |
+| `TIMELIMIT` | Wall-clock deadline expires | 360000 s |
+| `MAXITER` | Iteration limit reached | 200 |
 
-`AbsGapTol` (default 1e-4) is used only for display. `MaxCpuTime` is wall-clock time despite its name. The exact stall test is paraphrased from the research notes; check the code before relying on the wording.
+`MaxCpuTime` is wall-clock time despite its name. Worker queue waits use a
+deadline and timed-out owned workers are terminated. Blocking master solves
+are not interrupted, and external solver subprocesses may outlive workers.
+Final export is not covered by the worker-iteration deadline.
 
-**After the loop.** Unless `--benders_skip_final_export` is set, the driver sends EXPORT\_FINAL so each worker writes its own results at the incumbent. The incumbent investment decisions are written back into the planning instance, and the result status is mapped to OPTIMAL, TIMELIMIT, MAXITER or NONE. A STOP message then shuts the workers down.
+Artificial cap sides can both be enlarged during early initialization; bound
+caches are invalidated after enlargement. The box is frozen only when recourse
+bounds from the capped box have been installed as theta floors (the non-P&J
+initialisation path). In the default P&J path the cuts are cap-independent LP
+cuts and no theta floor depends on the caps, so an infeasible master or seed
+projection may still enlarge the caps. (A December 5 regression froze them
+unconditionally, which skipped the seed projection.) At convergence the
+driver removes artificial bounds and cap-dependent theta floors and solves an
+uncapped master relaxation without loading a new incumbent.
+`CAP_LIMIT` means the incumbent may still be useful, but is not a proof of
+global optimality. Prefer physical bounds over artificial caps; adjust the cap
+factor and restart if the log shows a cap-limited result.
+
+**Numerical tolerances (December 5 revision).** Solver output is accepted
+within scale-aware tolerances instead of the earlier near-machine limits:
+
+| Check | Tolerance |
+| --- | --- |
+| Master/worker linking value outside its bound | `max(1e-5, 1e-7 * magnitude)`, then clipped to the bound |
+| Native Phase-I primal / dual violation | `1e-4` each (`GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL`, `..._DUAL_TOL`) |
+| Native Phase-I objective agreement | `1e-6` relative (`GRIDPATH_BENDERS_PHASE1_CERT_TOL`); intercept is `min(primal, dual)` |
+| MIP incumbent integrality / rows | `1e-5` / `1e-6` relative (MOSEK's own integrality tolerance is `1e-5`) |
+| Convergence | relative gap `<= ConvTol`; absolute gap `<= max(AbsGapTol, ConvTol * |objective|)` |
+
+Why they occur: interior-point solves without crossover, presolve and
+postsolve return values that satisfy rows only to a relative tolerance, and
+rows here have right-hand sides up to `1e9`, so a variable can land `1e-7` to
+`1e-6` below its bound. Objectives near `6.6e12` cannot resolve an absolute
+gap of `1e-4` in double precision.
+
+**After the loop.** Unless `--benders_skip_final_export` is set, the driver sends EXPORT\_FINAL so each worker writes its own results at the incumbent. Timeout cleanup and absence of an incumbent skip export. STALLED and CAP_LIMIT map to a non-optimal solver termination condition.
 
 **Result object.** `BendersResult` holds the planning results, the status, histories of UB, LB and gap, and `final_export_status` (added in the patch described in section 11).
 
@@ -531,8 +602,8 @@ $$
 | --- | --- | --- | --- |
 | `--max_benders_iter` | MaxIter | 200 | Iteration cap |
 | `--benders_conv_tol` | ConvTol | \(10^{-10}\) | Relative gap tolerance |
-| `--benders_abs_gap_tol` | AbsGapTol | 1e-4 | Display only |
-| `--max_benders_cpu_time` | MaxCpuTime | 3600 | Wall-clock limit (s) |
+| `--benders_abs_gap_tol` | AbsGapTol | 1e-4 | Required absolute gap tolerance |
+| `--max_benders_cpu_time` | MaxCpuTime | 360000 | Wall-clock limit (s); master solves are not interrupted |
 | `--benders_stab_param` | StabParam | 0.025 | Initial γ |
 | `--benders_stab_dynamic` | StabDynamic | True | Adapt γ each iteration |
 | `--benders_stabilization_method` | StabilizationMethod | none | none, l1 or l2 |
@@ -540,8 +611,7 @@ $$
 | `--benders_operational_discrete_method` | OperationalDiscreteMethod | fixed\_z | pj\_relax or fixed\_z |
 | `--benders_operational_solver` | n/a | automatic | Solver for workers |
 | `--benders_skip_final_export` | n/a | False | Skip EXPORT\_FINAL (patch) |
-| none | DjcSeedStates | False | Seed DJC states |
-| none | DjcSeedMaxStates | 1024 | Cap on seeded states |
+| none | DjcSeedStates | False | Must remain false; unprojected state seeding is unsafe |
 | none | StallIter | 20 | Stall window |
 | none | StallGap | 1e-6 | Stall improvement threshold |
 | none | RecourseBoundOBBT | True | Try OBBT on the master when bounding linking variables for the recourse LP (section 8); False goes straight to the 1e8 cap |
@@ -550,16 +620,96 @@ The environment variable `GRIDPATH_BENDERS_SETUP` holds a JSON object that is me
 
 ## 13. Assumptions, limitations and open issues
 
-Everything below comes from reading the code. **None of it was run**, and items marked *inferred* are my reading, not confirmed behaviour.
+The safeguards below have focused regression tests; large production scenarios
+and licensed MOSEK performance have not been validated by those tests.
 
-**Correctness questions**
+**Current correctness limitations**
 
-- *Fixed-z cuts (inferred).* At a different x the operational MIP may choose a different integer state with lower cost, so a fixed-z cut can overestimate the true MIP cost.
-- *Integer cuts (inferred).* The integer below/above constraints in `add_state_recourse_cut` look one-directional, which could leave a validity gap.
-- *Infeasible subproblem, no discrete linking variables.* In the discrete phase it is silently skipped.
-- *`benders_states`* is appended every iteration with no visible de-duplication.
-- *Level-set `continue`* skips `planning_sol_hist.append`.
-- *DJC* sets `master_integrality_restored` to False (around line 373), which may be inconsistent with the later phase logic.
+- Integer recourse is evaluated correctly for incumbents, but the global LP
+  cuts may be too weak to prove optimality. Integer-only infeasibility stops
+  with `INTEGER_RECOURSE`; solving those cases generally requires an integer
+  L-shaped or other complete mixed-integer decomposition algorithm.
+- Generic policy month-hour requirements are rejected when their period spans
+  multiple temporal subproblems. The existing per-subproblem constraints apply
+  the full requirement repeatedly, and capacity-based contributions and
+  shortage penalties cannot safely be split by a simple target allocation.
+  Use the monolithic model for such cases. Single-temporal-subproblem periods
+  remain allowed; stochastic weather/hydro/availability keys are not counted
+  as additional temporal pieces.
+- Artificial-cap certification can conservatively return `CAP_LIMIT` even
+  where a true optimum exists. Missing or nonfinite global recourse bounds
+  fail explicitly instead of inventing theta floors.
+- Phase-I certificates use the dual objective paired with their dual slopes
+  and require finite, numerically acceptable MOSEK primal and dual data. If
+  the certificate is unavailable or inconsistent, the worker falls back to
+  the Pyomo restoration path, which can be considerably more expensive.
+- Trial linking values are clipped only for small bound roundoff; materially
+  out-of-bound values fail instead of generating cuts at a different point.
+
+**Performance-standard allocations and the December 4 run.** These allocations
+are signed emissions-budget transfers, not MW or MWh capacity limits. With K
+temporal subproblems, the MW allocations sum to
+`-(K-1) * standard_tco2_per_mw * eligible_capacity_mw`; MWh allocations sum
+to zero. Eligibility follows the project-to-standard-zone mapping and operating
+period membership. The physical allowance is standard times eligible capacity
+(MW standard) or eligible weighted production (MWh standard), but that allowance
+is not a valid independent box bound for each signed transfer. Credits and
+permitted overages also affect the transfer required by each operating case.
+Applying a nonnegative bound or substituting the current master's capacity for
+a global recourse bound would change the feasible region or invalidate later
+bounds. The startup recourse LP deliberately relaxes master transfer coupling;
+free transfers are now logged as informational, while other missing bounds and
+nonoptimal/unbounded recourse solves remain explicit warnings/errors. Actual
+worker trials impose the master's transfer values through linking equalities.
+
+The supplied run progressed past startup and failed on negative build roundoff
+between approximately `-6.6e-9` and `-2.5e-8` MW, not an unbounded
+performance-standard solve. Bound normalization was first widened to
+`max(1e-7, 1e-9 * magnitude)` and later (December 5) to
+`max(1e-5, 1e-7 * magnitude)`; see "Numerical tolerances" in section 9 and the
+change log in section 17. The parent normalizes its stored values before
+dispatch and planning-cost evaluation; native and Pyomo workers use the same
+rule. Larger discrepancies and nonfinite values still fail. This is a numerical
+tolerance, not permission for negative construction.
+
+**Follow-up: master-bound recovery.** The later December 4 log failed in the
+parent at `-1.1320991052562472e-7` MW, just outside the then-current `1e-7`
+absolute roundoff tolerance. `solve_planning_problem` now also catches finite
+bound violations specifically and
+re-solves the unchanged native MOSEK master with tighter primal/dual
+interior-point feasibility settings (`1e-10`). If an LP master still violates
+bounds, it retries once using primal simplex with basis bound tolerance `1e-9`
+and reads the basic solution instead of forcing interior-point solution
+loading. The simplex retry is not applied to mixed-integer masters.
+Every successful retry must report an optimal solver status and pass the
+original bound check; its own solver bounds are used for UB. Solver options
+and the interior-point loading flag are restored even on failure. Caps and
+linking bounds do not change (the clipping tolerance was subsequently widened
+as noted above). Nonfinite input,
+nonoptimal retry status, or persistent bound violations still fail explicitly;
+no invalid trial point is sent to workers. Large-scale production recovery is
+not guaranteed by the small regression tests and licensed MOSEK check.
+
+**Restoration performance and diagnosis.** An infeasible first trial can
+require Phase I for every operating key. Inspect the first master infeasibility
+and Phase-I row diagnostics before raising worker concurrency: a poor seed,
+binding allocation budgets, or undersized artificial caps can produce
+system-wide restoration. A projected seed may help only when it is feasible
+inside the frozen box. The worker admission budget is soft: if all other
+workers are idle yet retain persistent reservations, setting
+`GRIDPATH_BENDERS_EARLY_OVERCOMMIT=1` allows a worker to be admitted early
+above it when the operating system reports sufficient available memory. This
+early admission is off by default. The existing stalled-wait admission remains
+enabled by default.
+Set `GRIDPATH_BENDERS_MEMORY_OVERCOMMIT=0` to disable this behavior; otherwise
+`GRIDPATH_BENDERS_OVERCOMMIT_KEEP_FREE_GB` controls the retained free-memory
+margin (default 16 GiB). On a shared machine choose conservative concurrency
+and reserve settings; estimates and OS available memory are not enforced
+process limits. These changes avoid one reservation deadlock and unsafe
+repeated cap expansion; they do not prove a wall-time improvement for a
+particular scenario. Cut diagnostics retain only the 32 most recent feasible
+LP samples per subproblem, avoiding unbounded history and quadratic diagnostic
+work; this limit does not remove any master cuts.
 
 **Operational integrality relaxation and domain bounds.** The current `relax_operational_integrality` implementation in `subproblems.py` explicitly preserves the effective bounds before changing a variable's domain. For each unfixed binary or integer variable it first stores `lb, ub = var.bounds`, changes the domain to `Reals`, and then reapplies those stored bounds with `setlb` and `setub`. Consequently, an implicit domain bound such as the zero lower bound of `NonNegativeIntegers` is retained in the LP relaxation; the earlier concern that this routine silently drops domain-derived bounds does not describe the current branch. Fixed variables are left unchanged. This is distinct from OBBT's temporary relaxation of master integer domains, which changes domains and restores the original domains afterwards.
 
@@ -571,15 +721,13 @@ Everything below comes from reading the code. **None of it was run**, and items 
 **Dead or unused code**
 
 - `add_discrete_pattern_indicator`, `add_binary_pattern_constraints`, `add_integer_pattern_constraints` have no callers; the `linearized` phase is dead.
-- The Gurobi native indicator path is never enabled, since `_benders_native_indicator_data` is never set.
+- The state-conditioned cut helpers and native indicator path are not used by the current driver.
 - DJC and native paths raise `NotImplementedError` for non-binary integer linking variables.
 - The Benders code does not explicitly request or pass warm starts to the master solver. The direct Gurobi/MOSEK wrappers and GAMS adapter should be assessed separately if solver-side state reuse is important; see the solver-state discussion in section 3.
 
 **Documentation mismatches**
 
-- `AbsGapTol` is display-only; `MaxCpuTime` is wall time.
 - The CLI help for the master discrete method omits `none` and `linearized`.
-- `OperationalDiscreteMethod` defaults to pj\_relax in the `.get` call but fixed\_z on the CLI; the CLI wins.
 - The L2 docstring mentions division by objective\_scale² that is not applied.
 - The label "P&J" / pj\_relax is the code's own; I did not verify the attribution to a paper.
 
@@ -635,9 +783,9 @@ The defaults below are those declared by the parser in this branch. Boolean opti
 | \`--max_benders_iter\` | \`200\` | Maximum number of Benders iterations. Each iteration solves the master, evaluates the resulting linking-variable point in the operational workers, and adds optimality or feasibility information. Reaching this limit terminates the algorithm without implying convergence. |
 | \`--benders_conv_tol\` | \`1e-10\` | Relative convergence tolerance for the master upper bound and best complete-plan lower bound. A smaller tolerance asks for a tighter relative optimality gap and can require more iterations. |
 | \`--benders_abs_gap_tol\` | \`1e-4\` | Absolute optimality-gap tolerance in the objective's units (NPV dollars in this implementation). It complements the relative tolerance, particularly when objective values are close to zero or the relative gap is numerically uninformative. |
-| \`--max_benders_cpu_time\` | \`3600\` seconds | Time limit passed into the operational subproblem solve configuration. It is not the overall wall-clock limit for the entire Benders run; total run time also includes master solves, worker coordination, and other overhead. |
-| \`--benders_master_discrete_method\` | \`pj_relax\`; implementation accepts \`none\`, \`pj_relax\`, \`linearized\`, \`djc\` | Selects how discrete master/linking decisions are handled. \`pj_relax\` begins with a relaxed master phase and later handles discrete states using state-conditioned cuts. \`linearized\` uses the relaxed phase and linearized activation/mismatch constraints for state-conditioned cuts. \`djc\` represents the state-conditioned logic with native MOSEK disjunctive constraints and therefore requires the native MOSEK integration. \`none\` is intended for a master with continuous linking variables; if discrete linking variables are present, the implementation warns and falls back to \`pj_relax\`. |
-| \`--benders_operational_discrete_method\` | \`fixed_z\`; \`fixed_z\` or \`pj_relax\` | Controls non-linking integer variables in the operational subproblems. \`fixed_z\` fixes the operational integer state for the LP solve from which dual sensitivities are obtained. Those cuts are conditional on that fixed state. \`pj_relax\` relaxes operational integrality for the recourse LP instead. This setting does not select the treatment of master linking binaries; use \`--benders_master_discrete_method\` for those. |
+| \`--max_benders_cpu_time\` | \`360000\` seconds | Overall wall-clock deadline for worker waits and iterations; blocking master solves and final export are not interrupted. |
+| \`--benders_master_discrete_method\` | \`pj_relax\`; implementation accepts \`none\`, \`pj_relax\`, \`linearized\`, \`djc\` | Selects master integrality handling. All modes use global operational LP cuts; state-conditioned cuts are disabled. \`djc\` retains its native MOSEK requirement. \`none\` falls back to \`pj_relax\` when discrete linking variables exist. |
+| \`--benders_operational_discrete_method\` | \`fixed_z\`; \`fixed_z\` or \`pj_relax\` | \`fixed_z\` uses global LP cuts plus separate MIP incumbent evaluations. \`pj_relax\` is rejected if non-linking operational integers exist. |
 | \`--benders_use_pj_initialization\` | \`true\` | Enables Pecci--Jenkins-style initialization when the master has no discrete linking variables. It avoids the usual initial global recourse-bound calculation and uses the P\&J initialization sequence. If discrete linking variables are present, the implementation warns and retains the alternative initialization. |
 | \`--benders_stabilization_method\` | \`none\`; \`none\`, \`l1\`, \`l2\` | Selects the secondary objective used to choose the next trial point. \`none\` adds no L1/L2 distance objective; with the default nonzero level parameter, the level-set restriction still provides P\&J-style regularization. \`l1\` selects a point by minimizing a weighted sum of absolute deviations from the current centre. \`l2\` minimizes a weighted squared distance and uses the corresponding quadratic/conic representation. The distance penalties apply to the continuous linking variables selected by the implementation. |
 | \`--benders_stab_param\` | \`0.025\` | Sets the level-set parameter \(\gamma\). The level is formed from the current bounds as \(\ell=UB-\gamma(UB-LB)\). A smaller \(\gamma\) places the level closer to the upper bound; a larger value moves it toward the lower bound. L1 and L2 stabilization require a nonzero parameter. |
@@ -822,7 +970,7 @@ This section documents the change that moves each worker's operational model out
 | **Master phases** | `pj_relaxed` phase: master integrality relaxed. `restored`: master integrality restored after the relaxed phase. `linearized` and `djc` use discrete cuts. |
 | **Basic (`bas`), interior (`itr`), integer (`itg`) solution** | MOSEK's three solution types. For an LP the basic solution (from simplex, or from interior point followed by crossover) is used because it contains duals. `itg` is for MIPs. |
 | **Primal violation** | By how much the returned solution breaks a constraint or variable bound, divided by `max(1, abs(bound))` (a *relative* violation). |
-| **Tolerance** | The largest relative violation accepted: `1e-7` for the native check. |
+| **Tolerance** | The largest relative violation accepted: `1e-7` for the native LP check (`1e-6` for the MIP incumbent check; see section 17). |
 | **Fallback** | The rare path that rebuilds the Pyomo model (15.5.7). |
 | **Phase-I restoration** | The existing procedure that handles an infeasible subproblem (adds penalized slack to recover a feasible point and a valid cut). It needs the Pyomo model. |
 | **`DynamicComponents`** | A registry object that model modules append cost, revenue and load-balance terms to while a model is built. |
@@ -1318,3 +1466,204 @@ The references below cover the mathematical foundations of Benders decomposition
     A broad review of Benders decomposition theory and computational enhancements, including cut generation, stabilization, and applications. This is a useful general reference for methods not tied to a single implementation detail.
 
 **How these references relate to the implemented L1/L2 options.** In `regularization.py`, the level-set constraint restricts the master objective to remain within a specified fraction of the current optimality gap. The optional L1 and L2 secondary objectives then select a nearby trial point using, respectively, a weighted absolute-deviation objective and a weighted squared-deviation objective over the selected continuous linking variables. The L2 objective is also represented by an epigraph and rotated quadratic cone in the MOSEK path. Pecci and Jenkins (2025) is the closest application-specific reference for level-set regularization in capacity-expansion Benders; Ruszczyński (1986), Lemaréchal et al. (1995), Linderoth and Wright (2003), and Zverovich et al. (2012) provide broader background on regularized decomposition, bundle/level methods, and trust-region approaches. The particular L1/L2 objective variants in this repository are implementation choices and should not be attributed as exact formulations from any one of these papers.
+
+## 17. Change log: December 2026 audit and repairs
+
+This section lists every behavioural change made to the Benders implementation
+during the audit and the follow-up repairs, in the order a reader is likely to
+look for them. Each entry gives the problem, the change, and where it lives.
+Tests are listed at the end. Limitations that remain are in section 13.
+
+### 17.1 Convergence, termination and statuses (`algorithms.py`, `common_functions.py`)
+
+| Change | Detail |
+| --- | --- |
+| Convergence test | `_convergence_gaps` requires the relative gap `<= ConvTol` and the absolute gap `<= max(AbsGapTol, ConvTol * max(|UB|, |LB|))`, and `LB <= UB + ConvTol * |UB|`. `AbsGapTol` was previously display-only. The `ConvTol` term stops an absolute tolerance of `1e-4` from being demanded at objectives near `6.6e12`, where it is below double precision. |
+| `STALLED` status | A gap below `StallGap` that has not improved for `StallIter` iterations ends the run as **non-optimal** (it was reported as optimal). |
+| `CAP_LIMIT` status | A capped result that converged but cannot be certified by the uncapped master (17.3) ends the run as non-optimal. |
+| `INTEGER_RECOURSE` status | An operational MIP is infeasible at a plan whose LP relaxation was feasible (17.2). Non-optimal. |
+| Status mapping | `STALLED`, `CAP_LIMIT` and `INTEGER_RECOURSE` map to `TerminationCondition.other`. |
+| Time limit | `--max_benders_cpu_time` is a wall-clock deadline (default `360000` s). Worker queue waits (`_get_from_worker`, `_dispatch_window`) honour it; on expiry the run's own workers are terminated (`_terminate_workers`) and the final export is skipped. A master solve already running is not interrupted, and solver child processes may outlive a terminated worker. `benders()` is now a wrapper that always terminates the workers it created and restores the master's integer and binary domains and bounds. |
+| Help text | `--benders_conv_tol`, `--max_benders_cpu_time`, `--benders_master_discrete_method` and `--benders_operational_discrete_method` describe the actual behaviour. |
+| Setup default | `OperationalDiscreteMethod` defaults to `fixed_z` in `algorithms.py`, matching the CLI. |
+
+### 17.2 Cuts, integer recourse and incumbents (`algorithms.py`, `subproblems.py`, `mosek_task.py`, `planning.py`)
+
+* **Global LP cuts only.** Every trial asks the workers for the operational LP relaxation, including relaxed discrete linking variables. State-conditioned (fixed-z, big-M and native disjunctive) cuts are no longer used, because a cut fixed at one integer state is not a valid bound on the MIP recourse at another. The helper functions remain in the code but are unreachable from the driver.
+* **Cut intercept.** Results carry `cut_cost`, the conservative dual-side NPV bound compared with the primal NPV, in addition to `op_cost`. `op_cost` is still used for incumbents; `cut_cost` is used for cuts and the cut-sample diagnostics. Native LP solves read the dual objective and fail explicitly if it is unavailable.
+* **Incumbent evaluation.** When a candidate is LP-feasible and the subproblem has non-linking integers, the driver sends a separate `MIP_INCUMBENT` command (`_native_mip_incumbent`, `_pyomo_mip_incumbent`, `_mip_incumbent_command`). A result counts only if the solver proves optimality and the original rows, bounds and integrality are verified. A proven infeasible MIP stops the run as `INTEGER_RECOURSE`; unknown or non-optimal statuses raise an error and never yield a cut. Elastic mode is rejected for this command.
+* **Operational `pj_relax`** is rejected when non-linking integers exist, because the relaxation cannot certify the original problem.
+* **Relaxed-phase incumbents.** A P&J relaxed incumbent is not an incumbent of the original model: it is not exported, and `LB` is reset when integrality is restored. An integral-looking relaxed master optimum no longer ends the run as optimal.
+* **Master domains.** Relaxing and restoring master integer variables preserves their effective bounds (for example the lower bound of `NonNegativeIntegers`). OBBT does the same.
+* **DJC seeding.** `DjcSeedStates=true` raises an error: enumerated states were not necessarily feasible master plans. Use a projected `SeedPlan`.
+* **Upper bound.** `solve_planning_problem` and OBBT use the solver-reported bound (`solver_maximization_upper_bound`, the larger of the reported lower and upper bounds because LP adapters swap them), not merely the loaded incumbent objective. A missing bound raises an error.
+* **Diagnostics.** The feasible-sample history used for cut diagnostics keeps the 32 most recent samples per subproblem (`deque(maxlen=32)`); this does not remove any cut from the master.
+
+### 17.3 Artificial caps and recourse bounds (`master_start.py`, `planning.py`, `algorithms.py`)
+
+* **Two-sided enlargement.** Enlarging an active cap enlarges the matching lower and upper sides (a `[-10, 10]` box no longer became `[-100, 10]`). Overlapping active sides are all enlarged (`_ActiveCaps`), and every derived bound cache (`_benders_variable_bounds`, `_benders_persisted_bounds`, `_benders_fbbt_ub`, `_benders_scaled_caps`) is cleared.
+* **`enlarge_all_artificial_caps`** is shared by `solve_planning_problem` and `project_onto_master`.
+* **Freezing.** `_benders_caps_frozen` forbids enlargement when recourse bounds computed over the capped box were installed as theta floors (the non-P&J initialisation path). It is **not** set in the default P&J path, where no theta floor depends on the caps. An unconditional freeze introduced during the audit skipped the seed projection and was removed on December 5.
+* **Theta bounds.** `set_recourse_cost_lower_bounds` raises if any subproblem lacks a finite bound instead of inventing one.
+* **Uncapped certification.** `_uncapped_master_upper_bound` temporarily removes the registered caps and deactivates `ThetaLowerBound`, solves without loading a solution, and restores everything. The run is optimal only if that bound also meets the gap; otherwise `CAP_LIMIT`.
+* **Removed helper.** `validate_artificial_caps` is deleted: its concavity argument does not hold for a mixed-integer master, and the driver no longer calls it.
+* **Signed performance-standard transfers.** `PERFORMANCE_STANDARD_MW_ALLOCATION` and `..._MWH_ALLOCATION` are signed budget transfers, not capacity limits, and are left unbounded in the startup recourse LP (`is_signed_performance_standard_allocation` in `allocation_names.py`). They are logged once as informational instead of as 17,640 missing-bound warnings. Other missing bounds still warn. Worker trials impose the master's values through linking equalities, so correctness is unaffected.
+
+### 17.4 Phase-I, linking values and native solver checks (`mosek_task.py`, `subproblems.py`)
+
+* **Linking values.** `clip_linking_value` clips roundoff to the bound and raises `LinkingBoundViolation` for a material discrepancy. The native and Pyomo workers and the master all use it (`fix_linking_variables`, `MosekTaskRuntime.clip_linking_value`, `process_planning_sol`).
+* **Master bound recovery.** If the master returns a value outside its bound beyond the tolerance, `_retry_master_bound_violation` re-solves the unchanged master with tighter MOSEK feasibility tolerances and then, for an LP master, with primal simplex; options and the interior-point flag are restored afterwards. Nonfinite values are not retried.
+* **Phase-I certificate.** The native Phase-I cut uses the dual objective paired with its dual slopes, read via `getsolutioninfo` (tuple positions: primal objective 0, primal violations 1-4, dual objective 6, dual violations 7-10; verified against the installed MOSEK API). Missing, nonfinite or inconsistent data causes a fall back to the Pyomo restoration. The intercept is `min(primal, dual)`, and the cut is refused if `dual > primal` by more than the certificate tolerance.
+* **Recourse bound LP** takes the larger of the loaded objective and the solver bound, so it is a valid LP-relaxation bound.
+* **Pyomo restoration is unchanged.** If it reports "Near-zero Phase I but original LP is infeasible" the cause is a column-bound conflict and the worker still fails.
+
+### 17.5 Tolerances (December 5 revision)
+
+| Check | Value | Control |
+| --- | --- | --- |
+| Linking value outside a bound | `max(1e-5, 1e-7 * magnitude)`, then clipped | fixed in `clip_linking_value` |
+| Native Phase-I primal violation | `max(1e-4, 1e-8 * largest row magnitude)` (absolute; see 17.10) | `GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL` |
+| Native Phase-I dual violation | `1e-4` | `GRIDPATH_BENDERS_PHASE1_DUAL_TOL` |
+| Native Phase-I objective agreement | `1e-6` relative | `GRIDPATH_BENDERS_PHASE1_CERT_TOL` |
+| Native Phase-I duality gap | `1e-4` relative | `GRIDPATH_BENDERS_PHASE1_GAP_TOL` (unchanged) |
+| Native LP primal check | `1e-5` relative (was `1e-7`; see 17.10) | fixed in `primal_violation` |
+| MIP incumbent rows (native, Pyomo) | `1e-6` native, `1e-5` Pyomo | fixed |
+| MIP incumbent integrality | `1e-5` (MOSEK's own is `1e-5`) | fixed |
+| Convergence | see 17.1 | `ConvTol`, `AbsGapTol` |
+
+Why these arise: interior-point solves without crossover, presolve and
+postsolve satisfy rows only to a relative tolerance. Rows here have right-hand
+sides up to `1e9`, so variables can land `1e-7` to `1e-6` outside a bound. The
+original code clipped such values silently; the audit's first version made the
+same values fatal, and Phase-I limits near `1e-8` rejected solver output of
+`5e-7` to `2e-6`, forcing slow Pyomo fallbacks.
+
+### 17.6 Inputs, policies and memory (`run_scenario.py`, `operational_model_creation.py`, `algorithms.py`)
+
+* **Parallel lists.** `run_optimization_for_subproblem_stage_benders` requires the weather, hydro, availability and subproblem lists to be nonempty and of equal length, and rejects duplicate `ScenarioKey` values. The key set is built by `zip`, not a Cartesian product.
+* **Month-hour policies.** A generic-policy month-hour requirement that spans more than one temporal subproblem is rejected with an explicit error (`_reject_unsupported_month_hour_policy_decomposition`), because each subproblem would otherwise enforce the full requirement and the period-wide shortage penalty could be charged repeatedly. The temporal mapping is read once per process from `inputs_temporal` (non-spinup rows of the stage). Single-subproblem periods and extra weather/hydro/availability keys are allowed. Use the monolithic model otherwise.
+* **Memory admission.** The existing stalled-wait over-commit stays on by default (`GRIDPATH_BENDERS_MEMORY_OVERCOMMIT=0` disables it; `GRIDPATH_BENDERS_OVERCOMMIT_KEEP_FREE_GB`, default 16). Earlier admission when all other workers are idle is new and **off by default**: `GRIDPATH_BENDERS_EARLY_OVERCOMMIT=1`.
+
+### 17.7 New and changed environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GRIDPATH_BENDERS_EARLY_OVERCOMMIT` | `0` | Admit a worker above the soft memory budget when all other workers are idle and the OS reports enough free memory. |
+| `GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL` | `1e-4` | Absolute floor of the native Phase-I primal violation limit (was `1e-8`); scaled up with row magnitude. |
+| `GRIDPATH_BENDERS_FALLBACK_KEEP_FREE_GB` | `8` | Free memory kept beyond the reservation before a Pyomo fallback starts (17.10). |
+| `GRIDPATH_BENDERS_FALLBACK_WAIT` | `900` | Seconds a fallback waits for that free memory; `0` disables the wait. |
+| `GRIDPATH_BENDERS_PHASE1_DUAL_TOL` | `1e-4` | Native Phase-I dual violation limit (was `1e-6`). |
+| `GRIDPATH_BENDERS_PHASE1_CERT_TOL` | `1e-6` | Objective agreement and `dual > primal` allowance (was `1e-7`). |
+
+### 17.8 Tests added or changed
+
+| File | Covers |
+| --- | --- |
+| `tests/test_benders_algorithm_safeguards.py` | Convergence tolerances (small and `6.6e12` objectives); uncapped-bound certification, including a mixed-integer counterexample and unbounded or state-cut refusal; OBBT bound preservation; the driver does not certify an integral relaxed master when the operational MIP is feasible, infeasible, or equal to the relaxation. |
+| `tests/test_benders_cap_bookkeeping.py` | Two-sided enlargement, cache invalidation, frozen behaviour, projection enlarging in the unfrozen case, theta-bound validation, solver upper-bound use, and master bound-violation recovery (including failure and option restoration). |
+| `tests/test_benders_recourse_certificates.py` | Shared clipping across native and Pyomo paths with log-sized values; material violations rejected; Phase-I dual-objective cut, solver-scale violations accepted, bad certificates rejected; native and Pyomo `MIP_INCUMBENT`; signed transfers not warned about; `cut_cost`. |
+| `tests/test_benders_month_hour_policy.py` | Month-hour guard with a real Pyomo operational model and a temporal mapping, stochastic keys, and missing mappings. |
+| `tests/test_run_scenario_benders.py` | Parallel-list key construction (previously asserted a Cartesian product) and mismatched-list rejection. |
+
+### 17.9 December 5 (afternoon) repairs: borderline infeasibility and the seed projection
+
+* **Worker death on "Near-zero Phase I but original LP is infeasible".** The
+  Pyomo restoration (`restoration.restore`) found the elastic LP feasible with
+  a violation below `1e-9` (weighted), yet the strict LP was reported
+  infeasible by the solver: a numerical borderline, not a real infeasibility.
+  It used to raise, which killed the worker and the run. It now returns a
+  penalised optimality cut (`_borderline_cut`): minimise cost plus
+  `BORDERLINE_PENALTY * slack` (`1e4`) over the elastic model. The value
+  function `P(x)` of that problem satisfies `P(x) <= Q(x)` for every `x` and is
+  convex, so `theta >= P(x0) + lambda (x - x0)` is a valid cut for any penalty.
+  The result has `feasible=True`, `theta_coeff=1`, `borderline_restoration=True`
+  and an `elastic_violation` of at least `1e-4`, so the plan is never accepted
+  as an incumbent. The penalised LP is validated at `1e-5` relative. A genuine
+  infeasibility (positive Phase-I slack) still returns an ordinary feasibility
+  cut. Large infeasibilities caused by column-bound conflicts are not covered.
+* **Seed projection skipped as "infeasible inside frozen caps".** The
+  projection LP is feasible whenever the master is, so an infeasible status
+  from the interior-point method without crossover is usually numerical.
+  `solve_with_infeasibility_retry` (`master_start.py`) re-solves the unchanged
+  model with presolve-free primal simplex before caps are enlarged or the seed
+  is abandoned; options and the interior-point flag are restored. This applies
+  to the non-P&J path, where caps are frozen because theta floors depend on
+  them (the run that logged "Linking-variable bounds ... bounded" uses it). If
+  the model is genuinely infeasible the seed is still skipped.
+* **Reading a pasted log.** A pasted console buffer can mix output from several
+  runs. Check the traceback line numbers and the reported tolerance
+  (`roundoff tolerance=1e-09` belongs to the first audit version; the current
+  value is `max(1e-5, 1e-7 * magnitude)`) before assuming a fix has failed.
+
+New tests: `test_borderline_infeasible_lp_returns_valid_penalised_cut_not_worker_error`
+(`tests/test_benders_recourse_certificates.py`) and
+`test_projection_rechecks_mosek_infeasibility_before_enlarging_or_skipping`
+(`tests/test_benders_cap_bookkeeping.py`).
+
+### 17.10 7 December run: native crash during the Pyomo fallback
+
+Evidence, from the console log and from the worker crash log
+(`<scenario>/benders_crash_logs/worker_32_pid11468.log`):
+
+* Worker 32 died with exit code `3221225477` (`0xC0000005`, access violation)
+  inside `mosek.Task.optimize`, called from `restoration.restore` (the Pyomo
+  Phase-I restoration). The LP it was solving had grown from 673,065 rows (the
+  strict LP) to 1,146,380 rows (the elastic LP), and several other workers were
+  in the same fallback and logging "ran out of memory". The crash is therefore
+  consistent with a native allocation failure under memory pressure, which MOSEK
+  surfaces as an access violation rather than a catchable `MemoryError`. This is
+  an inference from those facts; the log does not show an allocation failure
+  directly.
+* Why so many workers were in the fallback: 27 workers reported "Native primal
+  check failed ... (worst relative violation 1.91e-06 / 3.81e-06)", which was
+  above the `1e-7` limit, and two (subproblems 37 and 49) had their **valid**
+  native Phase-I certificate rejected for "primal 0.000336" and "0.000214".
+  MOSEK reports absolute violations; with right-hand sides near `1e9` those are
+  about `3e-13` relative. Both were over-strict checks introduced by the audit.
+* About 2,200 "Unable to clone Pyomo component attribute ... `Fuel_Cost` ...
+  `_args_`" errors appeared. Pyomo logs this when copying a field raises any
+  exception and then **continues with the field set to `None`**. Earlier runs
+  with 16 and 29 fallbacks logged none, so this coincides with the memory
+  pressure; the exact exception was not recorded. A copy with missing expression
+  arguments would be a different model, so it must not be used.
+
+Changes:
+
+| Change | Where | Detail |
+| --- | --- | --- |
+| Native LP primal check | `MosekTaskRuntime.primal_violation` | default tolerance `1e-7` to `1e-5` relative. The tight-tolerance retry still runs first. |
+| Native Phase-I primal limit | `MosekTaskRuntime.phase_one` | `max(GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL (1e-4), 1e-8 * largest row magnitude)`. Validity of the cut rests on dual feasibility and the dual objective (weak duality), which are still checked at `1e-4`. |
+| Pyomo row/certificate checks | `restoration.py` | `PRIMAL_TOLERANCE` `1e-7` to `1e-5`, `CERTIFICATE_TOLERANCE` `1e-8` to `1e-6`, so the fallback does not reject what the native path now accepts. |
+| Incomplete clones | `restoration._complete_clone` | records Pyomo "Unable to clone" errors during `clone()` and raises `MemoryError`, which the existing fallback retry handles (free memory, wait, retry) instead of solving a degraded model. Used by `solve_original` and `restore`. |
+| Wait for free memory | `subproblems._wait_for_os_memory` | before each fallback attempt, waits until the OS reports `reservation + GRIDPATH_BENDERS_FALLBACK_KEEP_FREE_GB` (default 8) free, polling every 5 s for at most `GRIDPATH_BENDERS_FALLBACK_WAIT` seconds (default 900; `0` disables). After the timeout it proceeds, so it cannot add a new failure. |
+
+New environment variables: `GRIDPATH_BENDERS_FALLBACK_KEEP_FREE_GB` (`8`),
+`GRIDPATH_BENDERS_FALLBACK_WAIT` (`900`).
+
+Not fixed, and why: a genuinely infeasible subproblem that needs the Pyomo
+fallback still clones a model of this size and builds a 1.1-million-row LP.
+Fewer workers should now reach it, and they wait for memory first, but a native
+allocation failure cannot be caught. If it recurs, the crash log shows the call
+and the console shows which workers were in the fallback. Resident workers hold
+about 1.5 to 2.1 GiB each, so 72 of them use roughly 130 GiB of this 256 GiB
+machine; lowering `--n_parallel_solve` or `GRIDPATH_BENDERS_MEMORY_FRACTION`
+leaves more room for the fallback.
+
+Tests: `test_native_phase_one_primal_limit_scales_with_row_magnitude`,
+`test_native_lp_primal_check_is_relative_and_solver_scale`,
+`test_pyomo_row_check_uses_the_same_relative_tolerance`,
+`test_incomplete_pyomo_clone_is_a_retryable_memory_error`,
+`test_fallback_waits_for_free_os_memory_then_proceeds` and
+`test_fallback_wait_is_bounded_and_can_be_disabled`
+(`tests/test_benders_recourse_certificates.py`).
+
+### 17.11 What has and has not been verified
+
+The focused tests above pass, together with small checks against the installed
+MOSEK (a Phase-I certificate, an integer incumbent, an LP cut and a master
+retry). The full production scenario has not been re-run after these changes,
+so no speed-up is claimed. Remaining limitations are listed in section 13:
+integer recourse is evaluated correctly but the LP cuts may not close a
+nonzero integer gap; month-hour policies spanning several subproblems are
+unsupported; a blocking master solve cannot be interrupted by the time limit;
+and `CAP_LIMIT` can be returned conservatively.

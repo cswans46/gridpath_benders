@@ -176,7 +176,7 @@ def get_benders_flag_parser():
         "--benders_conv_tol",
         default=1e-10,
         type=float,
-        help="The convergence tolerance for Benders decomposition. Defaults to 1e-10.",
+        help="Relative Benders gap tolerance; both relative and absolute tolerances must be met. Defaults to 1e-10.",
     )
     parser.add_argument(
         "--benders_abs_gap_tol",
@@ -188,7 +188,7 @@ def get_benders_flag_parser():
         "--max_benders_cpu_time",
         default=360000,
         type=float,
-        help="The maximum CPU time for each Benders subproblem. Defaults to 3600 seconds.",
+        help="Benders wall-clock time limit in seconds (default 360000). Worker waits honor the deadline; a blocking master solve may exceed it.",
     )
     parser.add_argument(
         "--benders_skip_final_export",
@@ -214,13 +214,13 @@ def get_benders_flag_parser():
         "--benders_master_discrete_method",
         default="pj_relax",
         type=str,
-        help="The method for handling binary investment linking variables ('djc' or 'pj_relax') in the master problem. Defaults to 'pj_relax'.",
+        help="Master integrality method: none, pj_relax, linearized, or djc. All use global LP cuts. Defaults to pj_relax.",
     )
     parser.add_argument(
         "--benders_operational_discrete_method",
         default="fixed_z",
         type=str,
-        help="The method for handling binary operational non-linking variables ('fixed_z' or 'pj_relax'). Defaults to 'fixed_z'.",
+        help="Operational integrality method: fixed_z uses LP cuts and separate MIP incumbent solves; pj_relax requires no operational integers. Defaults to fixed_z.",
     )
     parser.add_argument(
         "--benders_stabilization_method",

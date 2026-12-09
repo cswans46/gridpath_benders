@@ -25,6 +25,15 @@ ALLOCATION_COMPONENTS = (
     "GENERIC_POLICY_ALLOCATION",
 )
 
+SIGNED_PERFORMANCE_STANDARD_ALLOCATIONS = (
+    "PERFORMANCE_STANDARD_MWH_ALLOCATION",
+    "PERFORMANCE_STANDARD_MW_ALLOCATION",
+)
+
+
+def is_signed_performance_standard_allocation(name):
+    return name.split("[", 1)[0] in SIGNED_PERFORMANCE_STANDARD_ALLOCATIONS
+
 
 def is_allocation_name(name):
     return any(

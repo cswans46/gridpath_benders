@@ -18,6 +18,9 @@ from pyomo.environ import (
 from pyomo.repn.standard_repn import generate_standard_repn
 from pyomo.contrib.solver.common.util import NoFeasibleSolutionError
 from gridpath.benders.gams_benders_solver import create_gams_solver
+from gridpath.benders.mosek_task import clip_linking_value
+from gridpath.benders.planning import solver_maximization_upper_bound
+from gridpath.benders.allocation_names import is_signed_performance_standard_allocation
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import singledispatch
 from typing import Any, Dict, List, NamedTuple
@@ -382,13 +385,7 @@ def fix_linking_variables(model, planning_sol, linking_vars):
                 f"'{name}', but it is missing from planning_sol.values."
             )
 
-        target = float(planning_sol.values[name])
-        # Master round-off can overshoot a linking variable's own bound by
-        # ~1e-12 relative, which makes the restoration LP infeasible.
-        if var.lb is not None and target < pyo.value(var.lb):
-            target = float(pyo.value(var.lb))
-        if var.ub is not None and target > pyo.value(var.ub):
-            target = float(pyo.value(var.ub))
+        target = clip_linking_value(name, planning_sol.values[name], var.bounds)
         constraint = model.BendersLinkingConstraints.add(var == target)
 
         model.BendersLinkingConstraintMap[name] = constraint
@@ -715,6 +712,46 @@ def _export_with_memory_retries(
     return status
 
 
+def _wait_for_os_memory(required_bytes, key):
+    """Wait until the OS reports enough free memory for a heavy fallback.
+
+    The cooperative coordinator only knows reservations. A native allocation
+    failure inside MOSEK is an access violation (exit code 3221225477), not a
+    catchable MemoryError, so worker 32 of the 7 December run was lost when
+    it started a 1.1-million-row Phase-I LP on a full machine. Waiting is
+    bounded; after the timeout the fallback proceeds (never a new failure).
+    """
+    keep_free = float(os.getenv("GRIDPATH_BENDERS_FALLBACK_KEEP_FREE_GB", "8")) * 1024**3
+    timeout = float(os.getenv("GRIDPATH_BENDERS_FALLBACK_WAIT", "900"))
+    if timeout <= 0:
+        return
+    deadline = time.monotonic() + timeout
+    announced = False
+    while True:
+        try:
+            available = psutil.virtual_memory().available
+        except Exception:
+            return
+        if available >= required_bytes + keep_free:
+            return
+        if time.monotonic() >= deadline:
+            logging.getLogger(__name__).warning(
+                "Pyomo fallback of %s proceeding with only %.1f GiB free "
+                "(wanted %.1f GiB) after waiting %.0f s.",
+                key, available / 1024**3, (required_bytes + keep_free) / 1024**3,
+                timeout,
+            )
+            return
+        if not announced:
+            logging.getLogger(__name__).warning(
+                "Pyomo fallback of %s waiting for %.1f GiB of free memory "
+                "(%.1f GiB available).",
+                key, (required_bytes + keep_free) / 1024**3, available / 1024**3,
+            )
+            announced = True
+        time.sleep(5)
+
+
 def _fallback_with_memory_retries(
     run_fallback, memory_coordinator, worker_index, base_reservation, key
 ):
@@ -734,6 +771,7 @@ def _fallback_with_memory_retries(
         if memory_coordinator is not None:
             memory_coordinator.set_reservation(worker_index, temporary=reservation)
         failed_for_memory = False
+        _wait_for_os_memory(reservation, key)
         try:
             return run_fallback()
         except Exception as exc:  # noqa: BLE001
@@ -1280,6 +1318,16 @@ def _native_task_trial(
         lambdas_all = runtime.linking_duals()
         lambdas = {name: lambdas_all[name] for name in active}
         op_cost = -runtime.objective_value()
+        try:
+            dual_npv = float(
+                runtime.task.getdualobj(runtime.solution_type)
+            ) * runtime.objective_scale
+        except Exception as error:
+            raise RuntimeError(
+                f"Native LP for {key} has no usable dual objective."
+            ) from error
+        if not math.isfinite(dual_npv):
+            raise RuntimeError(f"Native LP for {key} has a nonfinite dual objective.")
         discrete_cut_phase = bool(all_discrete_linking_names) and (
             (master_method == "pj_relax" and restored)
             or master_method in ("linearized", "djc")
@@ -1297,6 +1345,7 @@ def _native_task_trial(
             native_worst_violation=worst_violation,
             feasible=True,
             op_cost=float(op_cost),
+            cut_cost=-max(-op_cost, dual_npv),
             benders_lambda=lambdas,
             continuous_lambda=dict(lambdas),
             continuous_point={name: values[name] for name in active},
@@ -1308,6 +1357,195 @@ def _native_task_trial(
         )
     finally:
         runtime.end_trial()
+
+
+def _native_mip_incumbent(runtime, planning_sol, present_linking_vars, key=None):
+    """Solve and verify the original native operational MIP at one linking point."""
+    runtime.open()
+    present = set(present_linking_vars)
+    integer_names = list(runtime.integer_columns)
+    operational_integer_names = [
+        name for name in integer_names if name not in present
+    ]
+    is_mip = bool(operational_integer_names)
+    try:
+        values = {}
+        for name in present_linking_vars:
+            if name not in planning_sol.values:
+                raise KeyError(
+                    "Missing master value for linking variable {!r}".format(name)
+                )
+            values[name] = runtime.clip_linking_value(
+                name, planning_sol.values[name]
+            )
+        runtime.set_linking_values(values)
+        runtime.set_stage_params({})
+
+        has_integer_columns = bool(integer_names)
+        runtime.task.optimize()
+        candidates = (
+            [runtime.mosek.soltype.itg]
+            if has_integer_columns
+            else [runtime.mosek.soltype.bas, runtime.mosek.soltype.itr]
+        )
+        solution_type = None
+        statuses = []
+        proven_infeasible = False
+        for candidate in candidates:
+            try:
+                candidate_status = runtime.task.getsolsta(candidate)
+                candidate_problem_status = runtime.task.getprosta(candidate)
+            except Exception:
+                continue
+            statuses.append((candidate, candidate_status, candidate_problem_status))
+            optimal_status = (
+                runtime.mosek.solsta.integer_optimal
+                if has_integer_columns
+                else runtime.mosek.solsta.optimal
+            )
+            if candidate_status == optimal_status:
+                solution_type = candidate
+                break
+            if (
+                candidate_problem_status == runtime.mosek.prosta.prim_infeas
+                or candidate_status == runtime.mosek.solsta.prim_infeas_cer
+            ):
+                proven_infeasible = True
+
+        proven_optimal = solution_type is not None
+        if not proven_optimal:
+            if proven_infeasible:
+                return {"feasible": False, "is_mip": is_mip}
+            status_text = "; ".join(
+                "solsta={}, prosta={}".format(
+                    str(solution_status).rsplit(".", 1)[-1],
+                    str(problem_status).rsplit(".", 1)[-1],
+                )
+                for _, solution_status, problem_status in statuses
+            ) or "no MOSEK solution status available"
+            raise RuntimeError(
+                "MOSEK did not prove the MIP incumbent optimal for {} "
+                "({})".format(key, status_text)
+            )
+
+        runtime.solution_type = solution_type
+        valid, worst_violation = runtime.primal_violation(tolerance=1e-6)
+        if not valid:
+            raise RuntimeError(
+                "MOSEK MIP incumbent for {} failed original row/bound "
+                "validation (worst relative violation {:.6g}).".format(
+                    key, worst_violation
+                )
+            )
+        if has_integer_columns:
+            integer_values = runtime.primal_values(integer_names)
+            fractional = [
+                (name, value)
+                for name, value in integer_values.items()
+                if abs(value - round(value)) > 1e-5
+            ]
+            if fractional:
+                raise RuntimeError(
+                    "MOSEK MIP incumbent for {} failed original integrality "
+                    "validation: {}".format(key, fractional[:10])
+                )
+
+        op_cost = -float(runtime.objective_value())
+        if not math.isfinite(op_cost):
+            raise RuntimeError(
+                "MOSEK MIP incumbent for {} has a non-finite objective.".format(key)
+            )
+        return {"feasible": True, "op_cost": op_cost, "is_mip": is_mip}
+    finally:
+        runtime.end_trial()
+
+
+def _pyomo_mip_incumbent(
+    instance, optimiser, planning_sol, present_linking_vars, key=None,
+):
+    """Solve and validate an independent operational MIP incumbent."""
+    from gridpath.benders.restoration import primal_violations
+
+    present = set(present_linking_vars)
+    is_mip = any(
+        not variable.fixed
+        and variable.name not in present
+        and (variable.is_binary() or variable.is_integer())
+        for variable in instance.component_data_objects(
+            pyo.Var, active=True, descend_into=True
+        )
+    )
+    try:
+        fix_linking_variables(instance, planning_sol, present_linking_vars)
+        load_failed = False
+        try:
+            results = optimiser.solve(
+                instance,
+                tee=False,
+                symbolic_solver_labels=_use_symbolic_labels(optimiser),
+            )
+        except NoFeasibleSolutionError:
+            results = optimiser.solve(
+                instance,
+                tee=False,
+                symbolic_solver_labels=_use_symbolic_labels(optimiser),
+                load_solutions=False,
+            )
+            load_failed = True
+
+        termination = results.solver.termination_condition
+        if termination == TerminationCondition.infeasible:
+            return {"feasible": False, "is_mip": bool(is_mip)}
+        if termination != TerminationCondition.optimal:
+            raise RuntimeError(
+                "Pyomo operational MIP for {} did not prove optimality "
+                "(termination={}).".format(key, termination)
+            )
+        if load_failed:
+            raise RuntimeError(
+                "Pyomo operational MIP for {} reported optimality without "
+                "a loadable solution.".format(key)
+            )
+
+        violations = primal_violations(instance, 1e-5)
+        if violations:
+            raise RuntimeError(
+                "Pyomo MIP incumbent for {} failed original row/bound/"
+                "integrality validation: {}".format(key, violations[:10])
+            )
+        op_cost = -float(pyo.value(instance.OP_NPV))
+        if not math.isfinite(op_cost):
+            raise RuntimeError(
+                "Pyomo MIP incumbent for {} has a non-finite objective.".format(key)
+            )
+        return {"feasible": True, "op_cost": op_cost, "is_mip": bool(is_mip)}
+    finally:
+        instance.BendersLinkingConstraints.clear()
+        instance.BendersLinkingConstraintMap.clear()
+
+
+def _mip_incumbent_command(
+    message, native_task_runtime, instance, optimiser, present_linking_vars, key=None,
+):
+    """Execute the cut-free incumbent command and convert failures to responses."""
+    try:
+        if message.get("elastic_penalty") is not None:
+            raise ValueError("MIP_INCUMBENT does not support elastic mode.")
+        if message.get("planning_sol") is None:
+            raise ValueError("MIP_INCUMBENT requires planning_sol.")
+        if native_task_runtime is not None:
+            return _native_mip_incumbent(
+                native_task_runtime, message["planning_sol"],
+                present_linking_vars, key=key,
+            )
+        return _pyomo_mip_incumbent(
+            instance, optimiser, message["planning_sol"],
+            present_linking_vars, key=key,
+        )
+    except Exception as error:
+        return {
+            "error": "MIP_INCUMBENT failed for {}: {}".format(key, error),
+        }
 
 
 def _pyomo_recourse_fallback(
@@ -1699,6 +1937,46 @@ def _benders_subproblem_worker_impl(
                 memory_coordinator.set_reservation(worker_index, temporary=0)
             continue
 
+        if isinstance(message, dict) and message.get("command") == "MIP_INCUMBENT":
+            if memory_coordinator is not None:
+                memory_coordinator.set_reservation(
+                    worker_index, temporary=operation_temp_reservation
+                )
+            operation_start_rss, observed_peak_rss, monitor_stop, memory_monitor = (
+                _start_rss_monitor()
+            )
+            try:
+                mip_result = _mip_incumbent_command(
+                    message,
+                    native_task_runtime,
+                    instance,
+                    optimiser,
+                    present_linking_vars,
+                    key=key,
+                )
+            finally:
+                monitor_stop.set()
+                memory_monitor.join()
+                gc.collect()
+                current_rss = process_memory_rss()
+                if current_rss > 1.25 * operation_start_rss:
+                    _trim_process_memory()
+                    current_rss = process_memory_rss()
+                operation_temp_reservation = max(
+                    minimum_operation_temp,
+                    int(
+                        max(0, observed_peak_rss[0] - current_rss)
+                        * safety_factor
+                    ),
+                )
+                if memory_coordinator is not None:
+                    memory_coordinator.set_reservation(worker_index, temporary=0)
+                    memory_coordinator.set_reservation(
+                        worker_index, persistent=int(current_rss * safety_factor)
+                    )
+            output_queue.put((key, mip_result))
+            continue
+
         if native_task_runtime is not None:
             if memory_coordinator is not None:
                 memory_coordinator.set_reservation(worker_index, temporary=operation_temp_reservation)
@@ -1765,7 +2043,7 @@ def _benders_subproblem_worker_impl(
                     subop_sol = {
                         key_: native_result[key_]
                         for key_ in (
-                            "feasible", "op_cost", "benders_lambda", "continuous_lambda",
+                            "feasible", "op_cost", "cut_cost", "benders_lambda", "continuous_lambda",
                             "continuous_point", "theta_coeff", "operational_discrete_state",
                             "master_discrete_state", "is_mip", "operational_mip_variables",
                             "elastic_violation",
@@ -2429,10 +2707,13 @@ def process_subproblem_solution(
             "Active linking variables missing from planning solution: "
             f"{missing_linking_values}"
         )
-    continuous_point = {
-        name: float(planning_sol.values[name])
-        for name in active_linking_vars
-    }
+    continuous_point = {}
+    for name in active_linking_vars:
+        target = float(planning_sol.values[name])
+        variable = instance.find_component(name)
+        if variable is not None:
+            target = clip_linking_value(name, target, variable.bounds)
+        continuous_point[name] = target
 
     mip_term = (
         mip_results.solver.termination_condition
@@ -2460,6 +2741,13 @@ def process_subproblem_solution(
 
         _initialise_unloaded_objective_vars(instance.OP_NPV)
         op_cost = -value(instance.OP_NPV)
+        try:
+            dual_npv_upper = solver_maximization_upper_bound(mip_results) * dual_scale
+        except (AttributeError, ValueError) as error:
+            raise RuntimeError(
+                f"Operational LP for {subproblem_key} has no finite objective bounds."
+            ) from error
+        cut_cost = -max(-op_cost, dual_npv_upper)
 
         if os.environ.get("GRIDPATH_BENDERS_CREDIT_DIAG") and hasattr(
             instance, "Project_Carbon_Credits_Generated"
@@ -2546,6 +2834,7 @@ def process_subproblem_solution(
         return {
             "feasible": True,
             "op_cost": float(op_cost),
+            "cut_cost": float(cut_cost),
             "benders_lambda": benders_lambda,
             "continuous_lambda": continuous_lambda,
             "continuous_point": continuous_point,
@@ -2647,13 +2936,28 @@ def calculate_recourse_upper_bound(
             lp_instance, linking_var_names, linking_var_bounds
         )
         if still_unbounded:
-            logging.getLogger(__name__).warning(
-                "Recourse bound LP: %d linking variable(s) still lack a bound, "
-                "e.g. %s",
-                len(still_unbounded), still_unbounded[:10],
-            )
+            signed_transfers = [
+                name for name in still_unbounded
+                if is_signed_performance_standard_allocation(name)
+            ]
+            missing_physical_bounds = [
+                name for name in still_unbounded
+                if not is_signed_performance_standard_allocation(name)
+            ]
+            if signed_transfers:
+                logging.getLogger(__name__).info(
+                    "Recourse bound LP: %d signed performance-standard "
+                    "transfers left free as a relaxation of master coupling.",
+                    len(signed_transfers),
+                )
+            if missing_physical_bounds:
+                logging.getLogger(__name__).warning(
+                    "Recourse bound LP: %d linking variable(s) still lack a bound, "
+                    "e.g. %s",
+                    len(missing_physical_bounds), missing_physical_bounds[:10],
+                )
 
-        results, _ = _solve_scaled_recourse_lp(lp_instance, optimiser)
+        results, scale = _solve_scaled_recourse_lp(lp_instance, optimiser)
         termination = results.solver.termination_condition
 
         if termination != TerminationCondition.optimal:
@@ -2665,7 +2969,15 @@ def calculate_recourse_upper_bound(
             )
 
         _initialise_unloaded_objective_vars(lp_instance.OP_NPV)
-        bound = value(lp_instance.OP_NPV)
+        try:
+            bound = max(
+                value(lp_instance.OP_NPV),
+                solver_maximization_upper_bound(results) * scale,
+            )
+        except (AttributeError, ValueError) as error:
+            raise RuntimeError(
+                "Recourse bound LP returned no finite objective bounds."
+            ) from error
     finally:
         if restore_state is not None:
             _restore_after_bound_lp(restore_state)

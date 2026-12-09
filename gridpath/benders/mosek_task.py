@@ -53,6 +53,53 @@ def _mosek_enum_name(value):
     return str(value).split(".")[-1]
 
 
+class LinkingBoundViolation(ValueError):
+    """A finite master value violates its bound beyond accepted roundoff."""
+
+
+def clip_linking_value(name, target, bounds):
+    """Clip solver-scale roundoff, but reject a materially invalid master value."""
+    try:
+        target = float(target)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Benders linking value for {!r} is not numeric: {!r}".format(name, target)
+        ) from exc
+    if not math.isfinite(target):
+        raise ValueError(
+            "Benders linking value for {!r} is not finite: {!r}".format(name, target)
+        )
+
+    lower, upper = bounds
+    for bound_name, bound, is_lower in (
+        ("lower", lower, True),
+        ("upper", upper, False),
+    ):
+        if bound is None:
+            continue
+        bound = float(bound)
+        if not math.isfinite(bound):
+            continue
+        outside = bound - target if is_lower else target - bound
+        if outside <= 0.0:
+            continue
+        # Interior-point and presolved solves return bound violations far
+        # above 1e-9 on models whose right-hand sides reach 1e9; 1e-5 MW
+        # (10 W) is immaterial but covers that numerical noise.
+        tolerance = max(1e-5, 1e-7 * max(abs(target), abs(bound)))
+        if outside > tolerance:
+            relation = "below" if is_lower else "above"
+            raise LinkingBoundViolation(
+                "Benders linking value for {!r} is materially {} its {} "
+                "bound: value={!r}, bound={!r}, discrepancy={!r}, "
+                "roundoff tolerance={!r}".format(
+                    name, relation, bound_name, target, bound, outside, tolerance
+                )
+            )
+        target = bound
+    return target
+
+
 def write_pyomo_mosek_task(
     model,
     solver,
@@ -354,12 +401,7 @@ class MosekTaskRuntime:
     # Model edits (all bulk)
     # ------------------------------------------------------------------
     def clip_linking_value(self, name, target):
-        lb, ub = self.linking_bounds[name]
-        if lb is not None:
-            target = max(target, lb)
-        if ub is not None:
-            target = min(target, ub)
-        return target
+        return clip_linking_value(name, target, self.linking_bounds[name])
 
     def set_linking_values(self, values):
         missing = set(self.linking_rows).difference(values)
@@ -769,6 +811,9 @@ class MosekTaskRuntime:
             np.where(np.isfinite(upper), np.abs(upper), 0.0),
         ])
         weight = 1.0 / magnitude
+        # MOSEK reports ABSOLUTE violations. Rows here reach 1e9, so a 2e-4
+        # violation is 2e-13 relative; scale the sanity limit by the rows.
+        row_scale = float(magnitude.max()) if magnitude.size else 1.0
 
         rows_p = np.flatnonzero(has_lower)
         rows_n = np.flatnonzero(has_upper)
@@ -800,13 +845,66 @@ class MosekTaskRuntime:
                 )
                 return None
             sol = self.solution_type
-            primal = float(task.getprimalobj(sol))
+            # MOSEK exposes the primal/dual objectives and feasibility
+            # violations for a selected solution. Never substitute the primal
+            # objective when the dual objective is unavailable: the cut
+            # intercept must come from the same dual solution as its slopes.
             try:
+                primal = float(task.getprimalobj(sol))
+                solution_info = task.getsolutioninfo(sol)
                 dual = float(task.getdualobj(sol))
-            except Exception:
-                dual = primal
+                if len(solution_info) < 11:
+                    raise ValueError(
+                        "MOSEK returned incomplete solution-quality data"
+                    )
+                reported_primal = float(solution_info[0])
+                primal_violations = [
+                    float(solution_info[index]) for index in (1, 2, 3, 4)
+                ]
+                reported_dual = float(solution_info[6])
+                dual_violations = [
+                    float(solution_info[index]) for index in (7, 8, 9, 10)
+                ]
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s could not read MOSEK's primal/dual "
+                    "certificate: %s.", key_label, error,
+                )
+                return None
+            if not all(math.isfinite(value) for value in (
+                primal, reported_primal, dual, reported_dual,
+                *primal_violations, *dual_violations,
+            )):
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s returned non-finite objective or "
+                    "solution-quality data.", key_label,
+                )
+                return None
+            cert_scale = max(1.0, abs(primal), abs(dual))
+            cert_tol = float(os.getenv(
+                "GRIDPATH_BENDERS_PHASE1_CERT_TOL", "1e-6"
+            ))
+            if (
+                abs(primal - reported_primal) > cert_tol * cert_scale
+                or abs(dual - reported_dual) > cert_tol * cert_scale
+                or max(primal_violations) > max(
+                    float(os.getenv("GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL", "1e-4")),
+                    1e-8 * row_scale,
+                )
+                or max(dual_violations) > float(os.getenv(
+                    "GRIDPATH_BENDERS_PHASE1_DUAL_TOL", "1e-4"
+                ))
+            ):
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s: MOSEK solution certificate "
+                    "violations exceed tolerance (primal %.3g, dual %.3g).",
+                    key_label, max(primal_violations), max(dual_violations),
+                )
+                return None
             if not (math.isfinite(primal) and math.isfinite(dual)):
                 return None
+            # Within solver tolerance the two objectives are equal; use the
+            # smaller so the feasibility-cut intercept is never overstated.
             intercept = min(primal, dual)
             gap = abs(primal - dual) / max(1.0, abs(primal))
             if intercept <= 1e-9:
@@ -819,6 +917,13 @@ class MosekTaskRuntime:
                     "LP is infeasible; the cause is in column bounds. %s",
                     key_label, intercept,
                     self._column_bound_conflicts(point, n_var),
+                )
+                return None
+            if dual > primal + cert_tol * cert_scale:
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s: dual objective %.6g exceeds "
+                    "primal objective %.6g; refusing an invalid cut.",
+                    key_label, dual, primal,
                 )
                 return None
             if gap > float(os.getenv("GRIDPATH_BENDERS_PHASE1_GAP_TOL", "1e-4")):
@@ -922,7 +1027,7 @@ class MosekTaskRuntime:
             key_label, intercept, groups_text, rows_text or "n/a", links_text,
         )
 
-    def primal_violation(self, tolerance=1e-7):
+    def primal_violation(self, tolerance=1e-5):
         """Native replacement for the Pyomo ``primal_violations`` check.
 
         Computes, with NumPy and without any Pyomo object, the worst relative
