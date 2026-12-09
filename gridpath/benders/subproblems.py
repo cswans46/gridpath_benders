@@ -771,13 +771,29 @@ def _fallback_with_memory_retries(
         if memory_coordinator is not None:
             memory_coordinator.set_reservation(worker_index, temporary=reservation)
         failed_for_memory = False
-        _wait_for_os_memory(reservation, key)
+        slots = getattr(memory_coordinator, "fallback_slots", None)
+        if slots is not None:
+            # A fallback needs several GiB beyond the worker's steady state;
+            # with ~25 workers entering it at once the machine runs out of
+            # memory and a native allocation failure is an access violation
+            # (exit code 3221225477) that no try/except can catch. Admit only
+            # GRIDPATH_BENDERS_FALLBACK_SLOTS (default 2) fallbacks at a time.
+            if not slots.acquire(timeout=30):
+                logging.getLogger(__name__).warning(
+                    "Pyomo fallback of %s is queued behind other fallbacks.", key
+                )
+                slots.acquire()
         try:
-            return run_fallback()
-        except Exception as exc:  # noqa: BLE001
-            if not _is_memory_error(exc) or attempt == attempts:
-                raise
-            failed_for_memory = True
+            _wait_for_os_memory(reservation, key)
+            try:
+                return run_fallback()
+            except Exception as exc:  # noqa: BLE001
+                if not _is_memory_error(exc) or attempt == attempts:
+                    raise
+                failed_for_memory = True
+        finally:
+            if slots is not None:
+                slots.release()
         # The exception (and the frames that hold the clone) is released
         # here, before the memory is collected and the retry starts.
         if failed_for_memory:

@@ -79,6 +79,11 @@ class BendersMemoryCoordinator:
         self.persistent = context.Array("q", worker_count, lock=False)
         self.temporary = context.Array("q", worker_count, lock=False)
         self.condition = context.Condition(context.RLock())
+        # Heavy Pyomo fallbacks (clone + second MOSEK task) are admitted a few
+        # at a time across ALL workers; see _fallback_with_memory_retries.
+        self.fallback_slots = context.Semaphore(
+            max(1, int(os.getenv("GRIDPATH_BENDERS_FALLBACK_SLOTS", "2")))
+        )
 
     def _overcommit_allowed(self, requested_total, worker_index, reason="after a stalled wait"):
         """True if the OS reports enough free memory to exceed the soft budget."""
