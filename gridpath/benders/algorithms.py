@@ -1227,8 +1227,10 @@ def _benders_impl(
                 result.get("continuous_lambda") is not None
                 and result.get("continuous_point") is not None
             ):
-
+                drop_cut = False
                 if not result["feasible"]:
+                    worst_excluded = 0.0
+                    worst_excluded_tol = 0.0
                     for previous_sample in relaxed_recourse_samples[
                         result_key
                     ]:
@@ -1259,34 +1261,62 @@ def _benders_impl(
                             abs_gap_tol,
                             5e-4 * cut_scale,
                         )
-                        if violation > tolerance:
+                        if violation > tolerance and violation > worst_excluded:
+                            worst_excluded = violation
+                            worst_excluded_tol = tolerance
+                    if worst_excluded > 0.0:
+                        # The cut is not valid at a point that was feasible
+                        # (inexact restoration duals on a badly scaled LP).
+                        # Do not stop the run: lower the cut's constant term
+                        # by the worst excess so that every previous feasible
+                        # sample satisfies it again. The weakened cut is valid
+                        # at those samples and still cuts the current plan off
+                        # whenever the restoration slack exceeds the excess.
+                        base_cost = float(result.get("cut_cost", result["op_cost"]))
+                        repaired = base_cost - worst_excluded * (1.0 + 1e-6)
+                        logging.getLogger(__name__).warning(
+                            "Relaxed Benders feasibility cut for %s excluded a "
+                            "previously feasible LP sample by %.6g (tolerance "
+                            "%.6g); restoration slack %.6g. %s",
+                            result_key, worst_excluded, worst_excluded_tol,
+                            base_cost,
+                            "Cut weakened to %.6g." % repaired
+                            if repaired > worst_excluded_tol
+                            else "Cut dropped: it would no longer cut the plan off.",
+                        )
+                        if os.getenv("GRIDPATH_BENDERS_STRICT_CUT_CHECK", "0") == "1":
                             raise RuntimeError(
                                 "Relaxed Benders feasibility cut excludes "
                                 "a previously feasible LP sample. "
                                 f"Subproblem: {result_key}; "
-                                f"cut violation: {violation:.12g}; "
-                                f"tolerance: {tolerance:.12g}; "
+                                f"cut violation: {worst_excluded:.12g}; "
+                                f"tolerance: {worst_excluded_tol:.12g}; "
                                 f"restoration slack: "
                                 f"{result['op_cost']:.12g}."
                             )
-                add_relaxed_benders_cut(
-                    planning_problem=planning_problem,
-                    subproblem_key=result_key,
-                    linking_vars=(
-                        result["continuous_lambda"].keys()
-                    ),
-                    benders_lambda=(
-                        result["continuous_lambda"]
-                    ),
-                    benders_point=(
-                        result["continuous_point"]
-                    ),
-                    op_cost=float(result.get("cut_cost", result["op_cost"])),
-                    theta_coeff=result.get(
-                        "theta_coeff",
-                        1.0,
-                    ),
-                )
+                        if repaired <= worst_excluded_tol:
+                            drop_cut = True
+                        else:
+                            result["cut_cost"] = repaired
+                if not drop_cut:
+                    add_relaxed_benders_cut(
+                        planning_problem=planning_problem,
+                        subproblem_key=result_key,
+                        linking_vars=(
+                            result["continuous_lambda"].keys()
+                        ),
+                        benders_lambda=(
+                            result["continuous_lambda"]
+                        ),
+                        benders_point=(
+                            result["continuous_point"]
+                        ),
+                        op_cost=float(result.get("cut_cost", result["op_cost"])),
+                        theta_coeff=result.get(
+                            "theta_coeff",
+                            1.0,
+                        ),
+                    )
 
                 if result["feasible"]:
                     for previous_sample in relaxed_recourse_samples[

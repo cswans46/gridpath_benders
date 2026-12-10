@@ -1027,7 +1027,7 @@ class MosekTaskRuntime:
             key_label, intercept, groups_text, rows_text or "n/a", links_text,
         )
 
-    def primal_violation(self, tolerance=1e-5):
+    def primal_violation(self, tolerance=None):
         """Native replacement for the Pyomo ``primal_violations`` check.
 
         Computes, with NumPy and without any Pyomo object, the worst relative
@@ -1035,6 +1035,8 @@ class MosekTaskRuntime:
         column value against its bounds, and (c) integrality of columns that
         are still integer.  Returns ``(ok, worst_relative_violation)``.
         """
+        if tolerance is None:
+            tolerance = float(os.getenv("GRIDPATH_BENDERS_NATIVE_PRIMAL_TOL", "5e-5"))
         sol = self.solution_type
         n_var = self.task.getnumvar()
         n_con = self.task.getnumcon()

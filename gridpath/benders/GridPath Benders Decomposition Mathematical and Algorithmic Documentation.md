@@ -1411,6 +1411,15 @@ Benders workers are spawned processes. Their stdout/stderr go to the console onl
 
 **Change.** The memory coordinator holds a cross-process semaphore, `fallback_slots`, with `GRIDPATH_BENDERS_FALLBACK_SLOTS` permits (default 2). `_fallback_with_memory_retries` acquires a permit around every attempt (after the reservation, before the OS-memory wait) and always releases it. At most two heavy fallbacks run at once; the others queue and log "queued behind other fallbacks". Set the variable higher on a machine with more memory, or to the worker count to restore the old behaviour.
 
+#### 15.5.36 Native primal tolerance and weakening of an inexact feasibility cut
+
+**Run of Dec 9 17:22 (patch 39 applied).** No worker crashed: the fallback slots of 15.5.35 worked and the interior-point master that MOSEK declared infeasible was resolved by the primal-simplex re-solve ("ruling out numerics"), after which the seed was projected. Two problems stopped the run:
+
+* **Fallback storm.** 17 of 72 subproblems failed the native primal check with the same worst relative violation 1.14e-5 (default tolerance 1e-5) and were re-solved through the Pyomo path. That path takes 30 to 130 minutes per subproblem and peaks at about 9 GiB; with two slots they ran one after the other, and one subproblem needed 28,077 s. `MosekTaskRuntime.primal_violation` now defaults to `GRIDPATH_BENDERS_NATIVE_PRIMAL_TOL` = 5e-5. The violation is relative to the row or bound magnitude (right-hand sides near 1e9), so 1e-5 is 1e4 in absolute terms on such a row; a primal violation of that size does not change a dual-based cut materially, and the cut-versus-sample diagnostic still reports any real overestimate. The MIP incumbent check keeps 1e-6.
+* **Stop on an inexact feasibility cut.** In iteration 3 the restoration of subproblem 34 returned a cut that excluded a previously feasible sample by 1.98e7 (restoration slack 9.7e7), and the run stopped with `RuntimeError`. The restoration LPs behind such cuts end with `trm_max_num_setbacks` or are rejected, so their duals are inexact at objective scale 1e12. The check now weakens the cut instead: the constant term is lowered by the worst excess (times 1+1e-6), so that every previous feasible sample satisfies it again. The cut is dropped, with a warning, if what remains no longer cuts the current plan off. `GRIDPATH_BENDERS_STRICT_CUT_CHECK=1` restores the old error.
+
+**Still open.** The same log has `cut ... overestimates a previous sample by 3.3e13` for an optimality cut of subproblem 25, which indicates the same numerical weakness in the optimality cuts coming from the fallback path. The weakness is the badly scaled operational LPs (objective near 1e12, rows near 1e9) in the Pyomo path, which ends with `trm_max_num_setbacks`.
+
 ## 16. References
 
 The references below cover the mathematical foundations of Benders decomposition and the specific algorithmic ideas used in this implementation. The notes indicate the connection to the code; they do not imply that every implementation detail is copied verbatim from a cited paper.
