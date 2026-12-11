@@ -1186,6 +1186,7 @@ def _benders_impl(
     }
 
     djc_seeds = []
+    trust_state = {"best": math.inf, "center": None, "radius": None}
     # Seeded start (--benders_seed_plan): project a sensible plan onto the
     # master's feasible set and evaluate it first, so the first cuts are
     # taken at a meaningful point rather than at a capped optimum.
@@ -1820,7 +1821,7 @@ def _benders_impl(
             else:
                 previous_plan = planning_sol
                 planning_sol = deepcopy(unst_planning_sol)
-                # No violation-free plan yet: a box around the last evaluated
+                # No violation-free plan yet: a box around the best evaluated
                 # plan replaces the (unavailable) level set. 0 disables it.
                 trust_radius = float(
                     os.getenv("GRIDPATH_BENDERS_TRUST_RADIUS", "0.5")
@@ -1831,12 +1832,45 @@ def _benders_impl(
                     and (LB is None or not math.isfinite(LB))
                     and previous_plan is not None
                 ):
+                    # Feasibility-phase progress: total restoration slack of
+                    # the infeasible subproblems (the cost of the feasible ones
+                    # is not comparable with it).
+                    infeasible_slacks = [
+                        float(result.get("cut_cost", result["op_cost"]))
+                        for result in subop_sol.values()
+                        if not result.get("feasible", True)
+                    ]
+                    measure = (
+                        sum(infeasible_slacks) if infeasible_slacks else 0.0
+                    )
+                    if trust_state["radius"] is None:
+                        trust_state["radius"] = trust_radius
+                    if measure < trust_state["best"]:
+                        # Serious step: recentre on this plan and grow the box.
+                        trust_state["best"] = measure
+                        trust_state["center"] = previous_plan
+                        trust_state["radius"] = min(
+                            trust_state["radius"] * 1.5, 4.0 * trust_radius
+                        )
+                    else:
+                        # Null step: keep the best centre, shrink the box.
+                        trust_state["radius"] = max(
+                            trust_state["radius"] * 0.5, 0.02 * trust_radius
+                        )
+                    print(
+                        "Feasibility phase: {} infeasible subproblem(s), "
+                        "total restoration slack {:.6g} (best {:.6g}); "
+                        "trust radius {:.3g}.".format(
+                            len(infeasible_slacks), measure,
+                            trust_state["best"], trust_state["radius"],
+                        )
+                    )
                     planning_sol = _solve_trust_region_master(
                         planning_problem,
                         planning_variable_names,
                         stabilization_variables,
-                        previous_plan,
-                        trust_radius,
+                        trust_state["center"],
+                        trust_state["radius"],
                         optimiser,
                         planning_sol,
                         required_planning_variable_names,

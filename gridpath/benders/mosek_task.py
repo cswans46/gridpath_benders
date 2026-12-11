@@ -918,6 +918,23 @@ class MosekTaskRuntime:
                     key_label, intercept,
                     self._column_bound_conflicts(point, n_var),
                 )
+                # Keep the elastic task (the original LP plus slacks) next to
+                # subproblem.task for offline inspection.
+                if os.environ.get("GRIDPATH_BENDERS_PHASE1_DUMP", "1") != "0":
+                    try:
+                        dump_path = os.path.join(
+                            os.path.dirname(self.task_path),
+                            "phase_one_elastic.task",
+                        )
+                        task.writedata(dump_path)
+                        logging.getLogger(__name__).warning(
+                            "Wrote the Phase-I elastic task of %s to %s",
+                            key_label, dump_path,
+                        )
+                    except Exception as error:  # noqa: BLE001 - diagnostic only
+                        logging.getLogger(__name__).warning(
+                            "Could not write the Phase-I task: %r", error
+                        )
                 return None
             if dual > primal + cert_tol * cert_scale:
                 logging.getLogger(__name__).warning(

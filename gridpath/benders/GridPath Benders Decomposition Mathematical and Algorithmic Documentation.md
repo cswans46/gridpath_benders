@@ -1430,6 +1430,25 @@ Benders workers are spawned processes. Their stdout/stderr go to the console onl
 
 **Limits.** The box is centred on the seed plan in iteration 1, so the first plans stay within 50 % of the seed. If the seed is far from feasibility, progress is a factor of at most 1.5 per iteration in each variable; raise the radius for faster movement. Infeasible integer or binary master variables are not boxed.
 
+#### 15.5.38 Recentring the trust region on the best plan, and what the Dec 11 run shows
+
+**Run of Dec 11 (patch 41 applied, 11 iterations, 5 h 34 min).** The net operational cost grew from 1.9e14 to 1.8e17 (a factor of about 2.2 per iteration, against 1e14 to 1e21 in five iterations before the trust region), the master objective stayed at about -6.60e12 and LB at -inf. The run ended when worker 70 died with exit code 3221225477 in a native solve, at a plan whose operational cost was 1.8e17.
+
+**Reading the log.** "Net operational cost" is not a measure of progress while subproblems are infeasible: for those it is the sum of the restoration slacks, which scales with the magnitude of the plan. The Phase-I diagnostics show what is still violated. In the last iteration about 25 subproblems are infeasible in `Performance_Standard_Power_Unit_Constraint` (slack 5e6 to 1e7 tCO2 per subproblem, up to 3e6 per row) together with `Project_Carbon_Credits_Purchased_Constraint`, `Transmission_Target_Pos_Dir_Max_Constraint`, `Max_Fuel_Fraction_of_Blend_Opr_Constraint` and `TxSimple_Max_*`; about 15 more are infeasible only in `Fuel_Blending_Opr_Fuel_Burn_Constraint` (24 rows, each with violation 1). The performance-standard rows say that the plan emits millions of tonnes more than the allowance plus the per-subproblem allocation; the master's coupling `sum_w ALLOCATION = -(K-1) rate Capacity` makes this a joint condition on emitting capacity across subproblems, so it can only be repaired through builds and retirements.
+
+**Change.** The box of 15.5.37 was centred on the plan just evaluated, so it drifted with the master. It is now a proper trust region for the feasibility phase. The progress measure is the total restoration slack of the infeasible subproblems. A plan with a lower measure than all earlier ones is a serious step: the box is recentred on it and the radius grows by 1.5 (at most 4 x `GRIDPATH_BENDERS_TRUST_RADIUS`). Otherwise the centre stays at the best plan and the radius is halved (at least 2 % of the setting). Each iteration prints "Feasibility phase: N infeasible subproblem(s), total restoration slack S (best B); trust radius r." so that progress can be read directly. The plain master is still solved first for UB and cuts, so validity is unchanged.
+
+**Not fixed.** (1) The native crash (access violation) is not explained by memory (worker 70 had 1.3 GiB); the plan magnitudes feeding it were extreme, and the new centring should keep them smaller. (2) For subproblems 5, 15, 19 and others "Native Phase-I ... elastic optimum -1.5e-05 although the LP is infeasible" with no column-bound conflict: the elastic LP is declared feasible while MOSEK certifies infeasibility of the original, and these subproblems go to the slow Pyomo path. A negative elastic optimum means the elastic LP's objective or some rows (the 24-row fuel-blending equalities with right-hand side 8.244 and violation exactly 1) are not covered by slacks. This needs the LP of one such subproblem (`GRIDPATH_BENDERS_FAILURE_LP`) to be examined.
+
+#### 15.5.39 Failure dumps next to the subproblem task file
+
+Diagnostic files for a subproblem are now written to the same folder as its native task, `<scenario>/<weather>/<hydro>/<availability>/<subproblem>/<stage>/benders_task/` (this honours `GRIDPATH_BENDERS_TASK_DIR`), so that they stay together:
+
+* `phase_one_elastic.task` when native Phase-I finds a zero elastic optimum although the LP is infeasible (the case of 15.5.34 and of subproblems 5, 15 and 19 in the Dec 11 run). It is the original LP plus the elastic slacks. `GRIDPATH_BENDERS_PHASE1_DUMP=0` disables it.
+* `restoration_failed.lp` when the Pyomo restoration finds no reliable certificate (written with symbolic names). `GRIDPATH_BENDERS_RESTORATION_LP=<path>` redirects it to `<path>_<sub>.lp` and `GRIDPATH_BENDERS_RESTORATION_LP=0` disables it.
+
+At normal worker shutdown the working task files are deleted as before, but the folder is kept if one of these dumps exists. `GRIDPATH_BENDERS_FAILURE_LP` (master model on a failed master solve) is unchanged.
+
 ## 16. References
 
 The references below cover the mathematical foundations of Benders decomposition and the specific algorithmic ideas used in this implementation. The notes indicate the connection to the code; they do not imply that every implementation detail is copied verbatim from a cited paper.

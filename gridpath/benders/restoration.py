@@ -16,6 +16,14 @@ PRIMAL_TOLERANCE = 1e-5
 CERTIFICATE_TOLERANCE = 1e-6
 ZERO_SLACK_TOLERANCE = 1e-9
 BORDERLINE_PENALTY = 1e4
+
+# Set by the worker to the subproblem's benders_task directory.
+DUMP_DIRECTORY = None
+
+
+def set_dump_directory(path):
+    global DUMP_DIRECTORY
+    DUMP_DIRECTORY = path
 BORDERLINE_TOLERANCE = 1e-5
 
 
@@ -461,16 +469,34 @@ def restore(model, solver, active_names, point, subproblem_key):
         logging.getLogger(__name__).warning(
             "Restoration certificate rejected for %s: %s", subproblem_key, failures[-1]
         )
+    # Dump the failed restoration LP next to the subproblem's task file
+    # (<scenario>/<sub>/benders_task/), so that both stay together.
+    # GRIDPATH_BENDERS_RESTORATION_LP=<path> overrides the location and
+    # GRIDPATH_BENDERS_RESTORATION_LP=0 disables the dump.
     dump = os.environ.get("GRIDPATH_BENDERS_RESTORATION_LP")
-    if dump:
-        root, extension = os.path.splitext(dump)
-        sub = str(getattr(subproblem_key, "subproblem", subproblem_key)).replace(
-            os.sep, "_"
-        )
-        clone.write(
-            f"{root}_{sub}{extension or '.lp'}",
-            io_options={"symbolic_solver_labels": True},
-        )
+    if dump != "0":
+        try:
+            if dump:
+                root, extension = os.path.splitext(dump)
+                sub = str(
+                    getattr(subproblem_key, "subproblem", subproblem_key)
+                ).replace(os.sep, "_")
+                target = f"{root}_{sub}{extension or '.lp'}"
+            elif DUMP_DIRECTORY:
+                os.makedirs(DUMP_DIRECTORY, exist_ok=True)
+                target = os.path.join(DUMP_DIRECTORY, "restoration_failed.lp")
+            else:
+                target = None
+            if target:
+                clone.write(target, io_options={"symbolic_solver_labels": True})
+                logging.getLogger(__name__).warning(
+                    "Wrote the failed restoration LP of %s to %s",
+                    subproblem_key, target,
+                )
+        except Exception as error:  # noqa: BLE001 - diagnostic only
+            logging.getLogger(__name__).warning(
+                "Could not write the restoration LP: %r", error
+            )
     raise RuntimeError(
         f"No reliable restoration certificate for {subproblem_key}: {failures}"
     )

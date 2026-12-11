@@ -1809,6 +1809,8 @@ def _benders_subproblem_worker_impl(
             str(key.subproblem), str(key.stage), "benders_task",
         )
         native_task_path = os.path.join(native_task_directory, "subproblem.task")
+        from gridpath.benders import restoration as _restoration
+        _restoration.set_dump_directory(native_task_directory)
 
         # One permanent equality row per linking variable; only its RHS
         # changes between Benders iterations.
@@ -1891,7 +1893,21 @@ def _benders_subproblem_worker_impl(
             if native_task_runtime is not None:
                 native_task_runtime.close()
             if native_task_directory is not None and os.getenv("GRIDPATH_BENDERS_KEEP_TASKS", "0") != "1":
-                shutil.rmtree(native_task_directory, ignore_errors=True)
+                # Diagnostic dumps (phase_one_elastic.task, restoration_failed.lp)
+                # stay; only the working task files are removed.
+                dumps = ("phase_one_elastic.task", "restoration_failed.lp")
+                if any(
+                    os.path.exists(os.path.join(native_task_directory, name))
+                    for name in dumps
+                ):
+                    for name in os.listdir(native_task_directory):
+                        if name not in dumps:
+                            try:
+                                os.remove(os.path.join(native_task_directory, name))
+                            except OSError:
+                                pass
+                else:
+                    shutil.rmtree(native_task_directory, ignore_errors=True)
             break
 
         if native_task_runtime is not None and isinstance(message, dict) and message.get("command") == "EXPORT_FINAL":
