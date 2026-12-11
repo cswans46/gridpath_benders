@@ -1420,6 +1420,16 @@ Benders workers are spawned processes. Their stdout/stderr go to the console onl
 
 **Still open.** The same log has `cut ... overestimates a previous sample by 3.3e13` for an optimality cut of subproblem 25, which indicates the same numerical weakness in the optimality cuts coming from the fallback path. The weakness is the badly scaled operational LPs (objective near 1e12, rows near 1e9) in the Pyomo path, which ends with `trm_max_num_setbacks`.
 
+#### 15.5.37 Trust-region master while no violation-free plan exists
+
+**Run of Dec 10 (commit 49b33e1).** The run no longer crashes or stops, but it diverges. The net operational cost of the evaluated plans over iterations 1 to 6 is 1.9e14, 4.3e19, 5.2e19 (re-run), 3.2e20, 5.5e20, 1.3e21, while the master objective hardly moves (-6.601e12 to -6.608e12) and LB stays -inf, because no plan has yet had all 72 subproblems feasible. The cut diagnostic reports cuts that overestimate earlier samples by up to 9e18, and the sampled recourse values themselves are 1e17 to 1e18.
+
+**Cause.** With LB = -inf the level-set master of Pecci and Jenkins is switched off (15.5.32), so the next plan is the plain master optimum. Without a level set, a proximal term or a trust region, the plain master of a cut model jumps to an extreme point of the artificial caps after every new set of cuts (the classical instability of Kelley's cutting-plane method). At such a plan the operational LPs are evaluated far outside the range for which the model is meaningful (allocations and builds at the caps, penalty terms of 1e17 and more), their duals are inexact at that scale, and the resulting cuts are invalid (overestimates of 1e18), which makes the next plan worse again.
+
+**Change.** While LB is not finite, `_benders_impl` still solves the plain master (its objective remains the valid upper bound UB), and additionally solves the master inside a relative box around the plan that was just evaluated, `_solve_trust_region_master`. Each continuous planning variable `x_i` is restricted to `c_i +- r s_i` with `s_i = max(|c_i|, 0.01 * mean |c| of its variable family, 1e-6)` and radius `r` = `GRIDPATH_BENDERS_TRUST_RADIUS` (default 0.5; 0 disables). The box is intersected with the original bounds and enlarged x4 up to four times when the master is infeasible inside it (cap enlargement is switched off during these solves); original bounds and the cap strategy are restored afterwards. If no box works the plain optimum is used. The box only chooses the next trial plan; UB, cuts and incumbents are unaffected, so validity is preserved. Once a violation-free plan exists LB is finite and the level-set master takes over as before.
+
+**Limits.** The box is centred on the seed plan in iteration 1, so the first plans stay within 50 % of the seed. If the seed is far from feasibility, progress is a factor of at most 1.5 per iteration in each variable; raise the radius for faster movement. Infeasible integer or binary master variables are not boxed.
+
 ## 16. References
 
 The references below cover the mathematical foundations of Benders decomposition and the specific algorithmic ideas used in this implementation. The notes indicate the connection to the code; they do not imply that every implementation detail is copied verbatim from a cited paper.

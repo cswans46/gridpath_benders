@@ -432,6 +432,92 @@ def _dispatch_window(keys, make_message, window, input_queues, output_queues, wo
     return {key: results[key] for key in keys}
 
 
+def _solve_trust_region_master(
+    planning_problem, planning_variable_names, planning_variables, center,
+    radius, optimiser, fallback, required_variables,
+):
+    """Master solve inside a relative box around the last evaluated plan.
+
+    Used while no violation-free plan exists (LB = -inf). The level-set master
+    of Pecci-Jenkins is unavailable then, and the plain master jumps to an
+    extreme point of the artificial caps at every iteration (the recourse cost
+    of the evaluated plans grew from 1e14 to 1e21 in the Dec 10 run). Each
+    continuous planning variable is restricted to ``center +- radius * scale``
+    with scale = max(|center|, 1% of the mean |center| of its variable
+    family), so variables at zero can still move. The box is enlarged x4 when
+    the master is infeasible in it; bounds and the cap strategy are always
+    restored. ``fallback`` is returned if no box works.
+    """
+    log = logging.getLogger(__name__)
+    family_values = {}
+    for var in planning_variables:
+        value = center.values.get(var.name)
+        if value is None or not math.isfinite(value):
+            continue
+        family_values.setdefault(var.name.split("[")[0], []).append(abs(value))
+    family_floor = {
+        family: 1e-2 * (sum(values) / len(values))
+        for family, values in family_values.items()
+    }
+    saved = [(var, var.lb, var.ub) for var in planning_variables]
+    saved_strategy = getattr(planning_problem, "_benders_cap_strategy", None)
+    try:
+        # Infeasibility inside the box must not trigger cap enlargement.
+        planning_problem._benders_cap_strategy = "trust_region"
+        for attempt in range(1, 5):
+            for var, lower, upper in saved:
+                value = center.values.get(var.name)
+                if value is None or not math.isfinite(value):
+                    continue
+                scale = max(
+                    abs(value),
+                    family_floor.get(var.name.split("[")[0], 0.0),
+                    1e-6,
+                )
+                new_lower = value - radius * scale
+                new_upper = value + radius * scale
+                if lower is not None:
+                    new_lower = max(new_lower, lower)
+                if upper is not None:
+                    new_upper = min(new_upper, upper)
+                if new_lower > new_upper:  # centre outside the original bounds
+                    new_lower = new_upper = (
+                        new_lower if upper is None else new_upper
+                    )
+                var.setlb(new_lower)
+                var.setub(new_upper)
+            try:
+                solution, _obj, _results = solve_planning_problem(
+                    planning_problem,
+                    planning_variable_names,
+                    optimiser,
+                    required_variables=required_variables,
+                )
+                log.info(
+                    "Trust-region master solved (radius %.3g, attempt %d).",
+                    radius, attempt,
+                )
+                return solution
+            except Exception as error:  # noqa: BLE001 - infeasible in the box
+                log.warning(
+                    "Trust-region master failed with radius %.3g (%s); "
+                    "enlarging the box.", radius, str(error)[:120],
+                )
+                radius *= 4.0
+    finally:
+        for var, lower, upper in saved:
+            var.setlb(lower)
+            var.setub(upper)
+        if saved_strategy is None:
+            try:
+                del planning_problem._benders_cap_strategy
+            except AttributeError:
+                pass
+        else:
+            planning_problem._benders_cap_strategy = saved_strategy
+    return fallback
+
+
 def _terminate_workers(workers):
     """Stop only worker processes created by this Benders run."""
     for process in workers.values():
@@ -1732,7 +1818,29 @@ def _benders_impl(
                 )
 
             else:
+                previous_plan = planning_sol
                 planning_sol = deepcopy(unst_planning_sol)
+                # No violation-free plan yet: a box around the last evaluated
+                # plan replaces the (unavailable) level set. 0 disables it.
+                trust_radius = float(
+                    os.getenv("GRIDPATH_BENDERS_TRUST_RADIUS", "0.5")
+                )
+                if (
+                    trust_radius > 0
+                    and gamma != 0
+                    and (LB is None or not math.isfinite(LB))
+                    and previous_plan is not None
+                ):
+                    planning_sol = _solve_trust_region_master(
+                        planning_problem,
+                        planning_variable_names,
+                        stabilization_variables,
+                        previous_plan,
+                        trust_radius,
+                        optimiser,
+                        planning_sol,
+                        required_planning_variable_names,
+                    )
 
         planning_sol_hist.append(
             [   
