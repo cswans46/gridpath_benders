@@ -1449,6 +1449,25 @@ Diagnostic files for a subproblem are now written to the same folder as its nati
 
 At normal worker shutdown the working task files are deleted as before, but the folder is kept if one of these dumps exists. `GRIDPATH_BENDERS_FAILURE_LP` (master model on a failed master solve) is unchanged.
 
+#### 15.5.40 Audit of the Dec 11 run: elastic violation, trust-region failure and fallback
+
+**What the log shows (patches 42 and 43 applied, 4 h 36 min, 9 iterations).**
+
+* Iteration 1 evaluated the seed plan: **all 72 subproblems feasible**, net operational cost 1.9e14, master objective -6.601e12. LB stays -inf because the evaluations used elastic allocation slack (`elastic_violation > 1e-6`), which by design cannot set the lower bound.
+* The net operational cost in iterations 1 to 5 (1.9e14, 5.3e14, 8.3e14, 1.6e15, 5.2e15) is mostly the elastic penalty schedule, not a diverging plan: `ElasticPenalty * ElasticGrowth^k` = 0.1 * 2^k times the largest cost coefficient, so the penalty price doubles every iteration. The cost therefore rises even if the violation falls; the violation itself was not printed.
+* The progress measure of 15.5.39 counted only the restoration slack of infeasible subproblems. With all subproblems feasible it was 0 at every iteration, was never below the best value (0), so every step counted as a null step and the radius was halved to 0.0234 and then 0.01.
+* In iteration 6 the box master (radius 0.0469, 0.188, 0.75) failed: MOSEK ended with `trm_stall` and the interior-point solution violated variable bounds (`GenNewLin_Build_MW` of -0.034 against 0, 1.21 against 1.1875), and the bound-validation retry failed. The Farkas report printed for the box is a consequence of the same stall, not a new infeasibility.
+* The code then used the plain master optimum, an extreme point of the caps. Iteration 7 had net operational cost 3e21, 3 to 4 subproblems infeasible with restoration slack 4e7 to 9e7, and iteration 9 ended with worker 42 dying (exit code 3221225477) in a native solve at that plan. This is the failure of 15.5.37 again, entered through the fallback.
+
+**Changes.**
+
+* The progress measure is now the restoration slack of the infeasible subproblems plus the weighted elastic violation of all subproblems, i.e. the quantity that gates LB. The per-iteration line prints the number of subproblems with elastic violation, their total and maximum, the measure and the best measure.
+* A null step multiplies the radius by 0.7 (was 0.5) and never goes below 20 % of `GRIDPATH_BENDERS_TRUST_RADIUS` (was 2 %), because very thin boxes made the interior-point master stall.
+* If no box can be solved, the next plan is no longer the plain master optimum but `centre + 0.25 * (plain optimum - centre)` for continuous variables, clipped to the original bounds (`_damped_step`). The step is only a trial point, so UB and cuts are unaffected.
+* Option `GRIDPATH_BENDERS_THETA_NONNEGATIVE=1` sets every recourse variable `theta >= 0`. It is valid when net operational cost is a cost that is never negative (including the elastic penalty, which only adds cost), and then bounds the master from the first iteration. Default on (set to 0 to restore the old floor).
+
+**Recommended path.** (1) Watch the new "Feasibility phase" line: the total elastic violation must fall toward zero; once it is below 1e-6 for all subproblems LB becomes finite and the level-set master takes over. (2) If it falls too slowly, raise `ElasticIterations` and lower `ElasticGrowth`, since the doubling price makes the cuts steeper each iteration. (3) Switch on `GRIDPATH_BENDERS_THETA_NONNEGATIVE`. (4) Keep the failure dumps on to obtain the Phase-I task of subproblem 70.
+
 ## 16. References
 
 The references below cover the mathematical foundations of Benders decomposition and the specific algorithmic ideas used in this implementation. The notes indicate the connection to the code; they do not imply that every implementation detail is copied verbatim from a cited paper.

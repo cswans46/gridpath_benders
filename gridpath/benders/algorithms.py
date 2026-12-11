@@ -515,7 +515,38 @@ def _solve_trust_region_master(
                 pass
         else:
             planning_problem._benders_cap_strategy = saved_strategy
-    return fallback
+    return _damped_step(center, fallback, planning_variables, 0.25)
+
+
+def _damped_step(center, target, planning_variables, fraction):
+    """Point ``center + fraction * (target - center)`` for continuous variables.
+
+    Used when no trust-region master could be solved: the plain master optimum
+    ``target`` is an extreme point of the caps (it produced recourse costs of
+    1e21 and an access violation in the native solver), so only a fraction of
+    the step towards it is taken. The result stays inside the original bounds.
+    """
+    blended = deepcopy(target)
+    log = logging.getLogger(__name__)
+    moved = 0
+    for var in planning_variables:
+        c = center.values.get(var.name)
+        t = target.values.get(var.name)
+        if c is None or t is None or not (math.isfinite(c) and math.isfinite(t)):
+            continue
+        value_ = c + fraction * (t - c)
+        if var.lb is not None:
+            value_ = max(value_, var.lb)
+        if var.ub is not None:
+            value_ = min(value_, var.ub)
+        blended.values[var.name] = value_
+        moved += 1
+    log.warning(
+        "No trust-region master could be solved; taking %.0f%% of the step "
+        "towards the plain master optimum for %d variable(s).",
+        100 * fraction, moved,
+    )
+    return blended
 
 
 def _terminate_workers(workers):
@@ -1840,9 +1871,14 @@ def _benders_impl(
                         for result in subop_sol.values()
                         if not result.get("feasible", True)
                     ]
-                    measure = (
-                        sum(infeasible_slacks) if infeasible_slacks else 0.0
-                    )
+                    elastic_violations = [
+                        float(result.get("elastic_violation") or 0.0)
+                        for result in subop_sol.values()
+                    ]
+                    # Same quantity that gates LB: restoration slack of the
+                    # infeasible subproblems plus the weighted elastic
+                    # violation of the feasible ones.
+                    measure = sum(infeasible_slacks) + sum(elastic_violations)
                     if trust_state["radius"] is None:
                         trust_state["radius"] = trust_radius
                     if measure < trust_state["best"]:
@@ -1853,16 +1889,21 @@ def _benders_impl(
                             trust_state["radius"] * 1.5, 4.0 * trust_radius
                         )
                     else:
-                        # Null step: keep the best centre, shrink the box.
+                        # Null step: keep the best centre, shrink the box (not
+                        # below 20 % of the setting: a very thin box made the
+                        # interior-point master stall).
                         trust_state["radius"] = max(
-                            trust_state["radius"] * 0.5, 0.02 * trust_radius
+                            trust_state["radius"] * 0.7, 0.2 * trust_radius
                         )
                     print(
                         "Feasibility phase: {} infeasible subproblem(s), "
-                        "total restoration slack {:.6g} (best {:.6g}); "
-                        "trust radius {:.3g}.".format(
-                            len(infeasible_slacks), measure,
-                            trust_state["best"], trust_state["radius"],
+                        "{} with elastic violation (total {:.6g}, max {:.6g}), "
+                        "measure {:.6g} (best {:.6g}); trust radius {:.3g}.".format(
+                            len(infeasible_slacks),
+                            sum(1 for v in elastic_violations if v > 1e-6),
+                            sum(elastic_violations),
+                            max(elastic_violations, default=0.0),
+                            measure, trust_state["best"], trust_state["radius"],
                         )
                     )
                     planning_sol = _solve_trust_region_master(

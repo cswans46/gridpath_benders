@@ -403,6 +403,10 @@ def set_recourse_cost_lower_bounds(instance, recourse_cost_lower_bounds):
             "Missing or nonfinite recourse cost lower bounds for "
             f"subproblems: {missing!r}"
         )
+    if os.getenv("GRIDPATH_BENDERS_THETA_NONNEGATIVE", "1") == "1":
+        # Net operational cost is a cost and never negative in this model, so
+        # theta >= 0 is valid and bounds the master from the first iteration.
+        finite = {key: max(bound, 0.0) for key, bound in finite.items()}
     instance.ThetaLowerBound.clear()
     for subproblem_key, lower_bound in finite.items():
         instance.ThetaLowerBound.add(
