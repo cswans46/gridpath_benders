@@ -347,18 +347,20 @@ def get_benders_flag_parser():
     )
     parser.add_argument(
         "--benders_elastic_penalty",
-        default=0.1,
+        default=1.0,
         type=float,
         help="Penalty in the first elastic iteration, as a multiple of the "
         "sum of absolute objective coefficients of the subproblem per unit "
-        "of relative violation. Defaults to 0.1.",
+        "of relative violation. Defaults to 1.0.",
     )
     parser.add_argument(
         "--benders_elastic_growth",
-        default=2.0,
+        default=1.0,
         type=float,
         help="Factor by which the elastic penalty grows every iteration. "
-        "Defaults to 2.",
+        "Defaults to 1 (constant penalty, so all cuts describe the same "
+        "recourse function; values above 1 make later cuts steeper than "
+        "earlier samples and the master stalls).",
     )
     parser.add_argument(
         "--benders_operational_solver",

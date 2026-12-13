@@ -1468,6 +1468,10 @@ At normal worker shutdown the working task files are deleted as before, but the 
 
 **Recommended path.** (1) Watch the new "Feasibility phase" line: the total elastic violation must fall toward zero; once it is below 1e-6 for all subproblems LB becomes finite and the level-set master takes over. (2) If it falls too slowly, raise `ElasticIterations` and lower `ElasticGrowth`, since the doubling price makes the cuts steeper each iteration. (3) Switch on `GRIDPATH_BENDERS_THETA_NONNEGATIVE`. (4) Keep the failure dumps on to obtain the Phase-I task of subproblem 70.
 
+#### 15.5.41 Constant elastic penalty (patch 46)
+
+Log of the run after patch 45: the master objective is frozen at -6.63859e12 from iteration 2 on, the elastic violation never falls below the seed value (1.76e8), and about 30 cuts per iteration report "overestimates a previous sample" by almost the whole sample value (1e12 to 2.6e13). Cause: the elastic price was `0.1 * 2^k`, so every iteration evaluated a different recourse function. A cut from iteration k is steeper than the sample from iteration k-1 it is compared with, the cuts contradict each other, and the net operational cost grows by 2 to 3 times per iteration (1.96e14, 5.3e14, 8.8e14, 2.6e15, 3.2e15, 9.4e15). The price is now constant (`--benders_elastic_growth` default 1.0) and larger (`--benders_elastic_penalty` default 1.0) so that violating an allocation is never cheaper than fixing it. Set growth above 1 to restore the old schedule.
+
 ## 16. References
 
 The references below cover the mathematical foundations of Benders decomposition and the specific algorithmic ideas used in this implementation. The notes indicate the connection to the code; they do not imply that every implementation detail is copied verbatim from a cited paper.

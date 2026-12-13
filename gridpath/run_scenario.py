@@ -2652,10 +2652,10 @@ def solve(instance,
                 parsed_arguments, "benders_elastic_iterations", 10
             ),
             "ElasticPenalty": getattr(
-                parsed_arguments, "benders_elastic_penalty", 0.1
+                parsed_arguments, "benders_elastic_penalty", 1.0
             ),
             "ElasticGrowth": getattr(
-                parsed_arguments, "benders_elastic_growth", 2.0
+                parsed_arguments, "benders_elastic_growth", 1.0
             ),
         }
 

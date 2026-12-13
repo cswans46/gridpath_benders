@@ -1280,8 +1280,8 @@ def _benders_impl(
         if setup.get("ElasticAllocations", False) and k < int(
             setup.get("ElasticIterations", 10)
         ):
-            _elastic_penalty = float(setup.get("ElasticPenalty", 0.1)) * (
-                float(setup.get("ElasticGrowth", 2.0)) ** k
+            _elastic_penalty = float(setup.get("ElasticPenalty", 1.0)) * (
+                float(setup.get("ElasticGrowth", 1.0)) ** k
             )
         try:
             subop_sol = _dispatch_window(
