@@ -1090,9 +1090,34 @@ _NATIVE_RETRY_ATTEMPTS = (
         "MSK_DPAR_INTPNT_TOL_REL_GAP": "1e-10",
     }),
 )
+# Attempts made when MOSEK claims a primal infeasibility certificate. A
+# certificate from a badly scaled LP (coefficients 1e-3..250, right-hand sides
+# 3e-12..1.3e7) can be false: the dumped Phase-I task of a "certified
+# infeasible" subproblem solved with every elastic slack at zero. Presolve is
+# switched off because it is where such certificates usually originate.
+_VERIFY_INFEASIBLE_ATTEMPTS = (
+    ("primal simplex, presolve off", {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+        "MSK_DPAR_BASIS_TOL_X": "1e-9",
+    }),
+    ("dual simplex, presolve off", {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_DUAL_SIMPLEX",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+        "MSK_DPAR_BASIS_TOL_X": "1e-9",
+    }),
+    ("interior point, presolve off", {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_INTPNT",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+        "MSK_DPAR_INTPNT_TOL_PFEAS": "1e-10",
+        "MSK_DPAR_INTPNT_TOL_DFEAS": "1e-10",
+        "MSK_DPAR_INTPNT_TOL_REL_GAP": "1e-10",
+    }),
+)
 # MOSEK defaults, restored after a retry so tight tolerances never leak into
 # later stages/trials of a resident (non-offloaded) task.
 _MOSEK_TOLERANCE_DEFAULTS = {
+    "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_FREE",
     "MSK_DPAR_BASIS_TOL_X": "1.0e-6",
     "MSK_DPAR_INTPNT_TOL_PFEAS": "1.0e-8",
     "MSK_DPAR_INTPNT_TOL_DFEAS": "1.0e-8",
@@ -1240,18 +1265,29 @@ def _native_task_trial(
             log = logging.getLogger(__name__)
             statuses = [runtime.status_summary()]
             recovered = False
-            if not runtime.proved_infeasible():
-                for label, params in _NATIVE_RETRY_ATTEMPTS:
+            certified = runtime.proved_infeasible()
+            if not certified:
+                attempts = _NATIVE_RETRY_ATTEMPTS
+            elif os.getenv("GRIDPATH_BENDERS_VERIFY_INFEASIBLE", "1") != "0":
+                attempts = _VERIFY_INFEASIBLE_ATTEMPTS
+            else:
+                attempts = ()
+            if attempts:
+                for label, params in attempts:
                     runtime.set_stage_params(params)
                     if runtime.optimize(mixed_integer=False):
                         recovered = True
                         log.warning(
                             "Native LP for %s was not optimal (%s) but solved "
-                            "after retry (%s).", key, statuses[0], label,
+                            "after retry (%s)%s.", key, statuses[0], label,
+                            "; the MOSEK infeasibility certificate was FALSE"
+                            if certified else "",
                         )
                         break
                     statuses.append("{} -> {}".format(label, runtime.status_summary()))
-                    if runtime.proved_infeasible():
+                    if runtime.dual_infeasible() is not None:
+                        break
+                    if runtime.proved_infeasible() and not certified:
                         break
                 runtime.set_stage_params(_retry_restore_params(runtime, lp_optimizer))
             if not recovered and runtime.dual_infeasible() is not None:
@@ -1269,7 +1305,7 @@ def _native_task_trial(
                         "Set GRIDPATH_BENDERS_CONTINUE_ON_UNBOUNDED=1 to fall back "
                         "to the Pyomo restoration anyway.".format(key, report)
                     )
-            proved_before_phase_one = runtime.proved_infeasible()
+            proved_before_phase_one = certified or runtime.proved_infeasible()
             if not recovered and operational_state is None and os.getenv(
                 "GRIDPATH_BENDERS_NATIVE_PHASE1", "1"
             ) != "0":

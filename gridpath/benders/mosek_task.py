@@ -740,6 +740,56 @@ class MosekTaskRuntime:
         return "x%d" % int(column)
 
 
+    def _name_dump_task(self, n_var, n_con, rows_p, rows_n):
+        """Give every column and row of the Phase-I dump a readable name.
+
+        The task on disk has anonymous names (x1, x2, ...). The metadata keeps
+        the constraint and variable families as index ranges, so every row and
+        column is named ``<family>#<position in family>``; linking rows and
+        columns keep their real Pyomo names; the elastic slack columns are named
+        after the row they relax. Names are only set for the dump, never in the
+        normal solve path.
+        """
+        task = self.task
+
+        def label_ranges(groups, size):
+            labels = [None] * size
+            for group, ranges in groups.items():
+                position = 0
+                for start, stop in ranges:
+                    for index in range(int(start), min(int(stop), size)):
+                        labels[index] = "%s#%d" % (group, position)
+                        position += 1
+            return labels
+
+        row_labels = label_ranges(self.row_groups, n_con)
+        column_labels = label_ranges(self.column_groups, n_var)
+        for name, row in self.linking_rows.items():
+            if 0 <= int(row) < n_con:
+                row_labels[int(row)] = str(name)
+        for name, column in self.linking_columns.items():
+            if 0 <= int(column) < n_var:
+                column_labels[int(column)] = str(name)
+
+        def safe(text, fallback):
+            text = fallback if text is None else str(text)
+            return "".join(ch if 32 < ord(ch) < 127 else "_" for ch in text)
+
+        for row in range(n_con):
+            task.putconname(row, safe(row_labels[row], "row%d" % row))
+        for column in range(n_var):
+            task.putvarname(column, safe(column_labels[column], "col%d" % column))
+        for offset, row in enumerate(rows_p):
+            task.putvarname(
+                n_var + offset,
+                "elastic_lo[%s]" % safe(row_labels[int(row)], "row%d" % int(row)),
+            )
+        for offset, row in enumerate(rows_n):
+            task.putvarname(
+                n_var + len(rows_p) + offset,
+                "elastic_up[%s]" % safe(row_labels[int(row)], "row%d" % int(row)),
+            )
+
     def phase_one(self, active_names, point, key_label="", diag_groups=8):
         """Native Phase-I on the loaded task (replaces the Pyomo restoration).
 
@@ -926,6 +976,8 @@ class MosekTaskRuntime:
                             os.path.dirname(self.task_path),
                             "phase_one_elastic.task",
                         )
+                        if os.environ.get("GRIDPATH_BENDERS_DUMP_NAMES", "1") != "0":
+                            self._name_dump_task(n_var, n_con, rows_p, rows_n)
                         task.writedata(dump_path)
                         logging.getLogger(__name__).warning(
                             "Wrote the Phase-I elastic task of %s to %s",
