@@ -220,6 +220,18 @@ def _memory_budget_from_system():
         raise ValueError("GRIDPATH_BENDERS_MINIMUM_RESERVE_GB must be non-negative.")
     reserve = max(reserve_fraction * total, minimum_reserve_gb * 1024**3)
     system_budget = int(min(fraction * total, max(0, total - reserve)))
+    # Physical RAM already taken by other processes (leftover workers of a
+    # crashed run, browsers, editors) is not available to the workers, so the
+    # budget must not exceed what is free now.
+    available = psutil.virtual_memory().available
+    if os.getenv("GRIDPATH_BENDERS_BUDGET_FROM_AVAILABLE", "1") == "1":
+        system_budget = int(min(system_budget, max(0, available - reserve * 0.5)))
+    logging.getLogger(__name__).info(
+        "Benders memory: total %.1f GiB, available %.1f GiB, worker budget %.1f GiB "
+        "(parent RSS %.1f GiB).",
+        total / 1024**3, available / 1024**3, system_budget / 1024**3,
+        psutil.Process(os.getpid()).memory_info().rss / 1024**3,
+    )
     # The parent retains the planning master and is not one of the workers;
     # account for its current RSS before allocating the worker-pool budget.
     master_rss = psutil.Process(os.getpid()).memory_info().rss
