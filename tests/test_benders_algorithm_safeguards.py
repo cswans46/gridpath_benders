@@ -35,6 +35,74 @@ class TestBendersConvergence(unittest.TestCase):
         self.assertFalse(converged)
 
 
+class TestSimplexMaster(unittest.TestCase):
+    def test_options_and_interior_point_flag_are_restored(self):
+        solver = SimpleNamespace(
+            name="mosek",
+            options={"MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_INTPNT"},
+            _benders_interior_point=True,
+        )
+
+        with algorithms._simplex_master(solver):
+            self.assertEqual(
+                solver.options["MSK_IPAR_OPTIMIZER"], "MSK_OPTIMIZER_FREE_SIMPLEX"
+            )
+            self.assertFalse(solver._benders_interior_point)
+
+        self.assertEqual(
+            solver.options["MSK_IPAR_OPTIMIZER"], "MSK_OPTIMIZER_INTPNT"
+        )
+        self.assertTrue(solver._benders_interior_point)
+
+    def test_other_solvers_are_left_alone(self):
+        solver = SimpleNamespace(name="gurobi", options={})
+
+        with algorithms._simplex_master(solver):
+            self.assertEqual(solver.options, {})
+
+
+class TestStaleSeedPlan(unittest.TestCase):
+    def _targets(self, plan, names, fresh=False):
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        from gridpath.benders.master_start import resolve_seed_targets
+
+        model = pyo.ConcreteModel()
+        for name in names:
+            setattr(model, name, pyo.Var(bounds=(0, 10)))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "benders_incumbent_plan.json")
+            with open(path, "w", encoding="utf-8") as stream:
+                json.dump({"version": 1, "values": plan}, stream)
+            env = {"GRIDPATH_BENDERS_FRESH_SEED": "1"} if fresh else {}
+            with mock.patch.dict(os.environ, env):
+                targets, note = resolve_seed_targets(
+                    model, "auto", directory, names
+                )
+            return targets, note, os.path.exists(path + ".stale")
+
+    def test_complete_plan_is_used(self):
+        targets, _, moved = self._targets({"a": 3.0, "b": 4.0}, ["a", "b"])
+        self.assertEqual(targets, {"a": 3.0, "b": 4.0})
+        self.assertFalse(moved)
+
+    def test_plan_missing_master_variables_is_set_aside(self):
+        targets, note, moved = self._targets({"a": 3.0}, ["a", "b"])
+        self.assertEqual(targets, {"a": 0.0, "b": 0.0})
+        self.assertIn("ignored", note)
+        self.assertTrue(moved)
+
+    def test_fresh_seed_switch_ignores_a_complete_plan(self):
+        targets, _, moved = self._targets(
+            {"a": 3.0, "b": 4.0}, ["a", "b"], fresh=True
+        )
+        self.assertEqual(targets, {"a": 0.0, "b": 0.0})
+        self.assertTrue(moved)
+
+
 class TestUncappedMasterBound(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -328,6 +328,10 @@ class MosekTaskRuntime:
         self.column_groups = dict(metadata.get("column_groups") or {})
         self._elastic_first = None
         self._elastic_weights = None
+        # Set when the loaded task was modified beyond what reset_touched()
+        # undoes (Phase-I slack columns, replaced objective).
+        self._dirty = False
+        self.phase_one_recovered = False
         self._touched_columns = sorted(int(c) for c in self.native_bounds)
         if self.task is not None:
             self._apply_params({})
@@ -377,9 +381,10 @@ class MosekTaskRuntime:
 
     def end_trial(self):
         """Called after every trial: dispose (offload) or reset touched columns."""
-        if self.offload or self._elastic_first is not None:
+        if self.offload or self._elastic_first is not None or self._dirty:
             # An elastic trial adds columns; never reuse that task.
             self._elastic_first = None
+            self._dirty = False
             self.close()
         else:
             self.reset_touched()
@@ -401,7 +406,20 @@ class MosekTaskRuntime:
     # Model edits (all bulk)
     # ------------------------------------------------------------------
     def clip_linking_value(self, name, target):
-        return clip_linking_value(name, target, self.linking_bounds[name])
+        value = clip_linking_value(name, target, self.linking_bounds[name])
+        # Interior-point masters return 1e-11..1e-7 noise for variables that
+        # are zero; next to coefficients of 250 and right-hand sides of 1e7
+        # such values fed MOSEK's false infeasibility certificates, so values
+        # below the snap tolerance become exactly 0 (the same snapped value is
+        # used for the solve and the cut).
+        snap = float(os.getenv("GRIDPATH_BENDERS_LINKING_SNAP", "1e-6"))
+        if value != 0.0 and abs(value) < snap:
+            lower, upper = self.linking_bounds[name]
+            if (lower is None or float(lower) <= 0.0) and (
+                upper is None or float(upper) >= 0.0
+            ):
+                return 0.0
+        return value
 
     def set_linking_values(self, values):
         missing = set(self.linking_rows).difference(values)
@@ -474,7 +492,13 @@ class MosekTaskRuntime:
             candidates = [self.mosek.soltype.bas, self.mosek.soltype.itr]
         self.solution_type = None
         for candidate in candidates:
-            if self._is_optimal(self.task.getsolsta(candidate)):
+            try:
+                status = self.task.getsolsta(candidate)
+            except self.mosek.Error:
+                # E.g. a presolve-free simplex run defines no interior-point
+                # solution; that candidate simply does not hold an optimum.
+                continue
+            if self._is_optimal(status):
                 self.solution_type = candidate
                 return True
         return False
@@ -607,6 +631,72 @@ class MosekTaskRuntime:
         if len(result) == 3:      # (nzj, subj, valj)
             return [int(i) for i in result[1]]
         return [int(i) for i in result[0]]   # (subj, valj)
+
+    def _carried_activity(self, values):
+        """Per row: sum of |a_ij x_j| over the fixed linking columns j."""
+        carried = np.zeros(self.task.getnumcon(), dtype=float)
+        for name, column in self.linking_columns.items():
+            value = abs(float(values.get(name, 0.0)))
+            if value == 0.0:
+                continue
+            result = self.task.getacol(int(column))
+            subs, vals = (result[1], result[2]) if len(result) == 3 else result
+            np.add.at(
+                carried, np.asarray(subs, dtype=np.int64),
+                np.abs(np.asarray(vals, dtype=float)) * value,
+            )
+        return carried
+
+    def allocation_rows(self):
+        """Non-linking rows that contain a policy-allocation linking column."""
+        from gridpath.benders.allocation_names import is_allocation_name
+
+        columns = [
+            int(c) for n, c in self.linking_columns.items()
+            if is_allocation_name(n)
+        ]
+        rows = set()
+        for column in columns:
+            rows.update(self._rows_of_column(column))
+        rows.difference_update(int(r) for r in self.linking_rows.values())
+        return np.array(sorted(rows), dtype=np.int64)
+
+    def _row_entries(self, row):
+        result = self.task.getarow(int(row))
+        if len(result) == 3:      # (nzi, subi, vali)
+            return result[1], result[2]
+        return result[0], result[1]   # (subi, vali)
+
+    def allocation_row_weights(self, rows, values):
+        """Relative violation weights ``1 / scale`` for the allocation rows.
+
+        ``scale = max(1, |l|, |u|, sum_j |a_ij x_j|)`` over the fixed linking
+        columns of the row. The performance-standard rows have a zero
+        right-hand side (the allocation is a column), so the usual
+        ``1 / max(1, |l|, |u|)`` weighting left their violations in raw units
+        (slacks of 3.9e10) and made the penalised cost 1e19; with this scale a
+        violation is a fraction of what the row carries.
+        """
+        column_value = {}
+        for name, column in self.linking_columns.items():
+            if name in values:
+                column_value[int(column)] = abs(float(values[name]))
+        scales = np.ones(len(rows), dtype=float)
+        bk = self.mosek.boundkey
+        for k, row in enumerate(rows):
+            key, lower, upper = self.task.getconbound(int(row))
+            scale = 1.0
+            if key in (bk.lo, bk.ra, bk.fx):
+                scale = max(scale, abs(lower))
+            if key in (bk.up, bk.ra, bk.fx):
+                scale = max(scale, abs(upper))
+            subs, vals = self._row_entries(row)
+            carried = sum(
+                abs(float(v)) * column_value.get(int(j), 0.0)
+                for j, v in zip(subs, vals)
+            )
+            scales[k] = max(scale, carried)
+        return 1.0 / scales
 
     def add_elastic_allocations(self, multiplier):
         """Let rows that use a policy allocation be violated at a penalty.
@@ -790,7 +880,142 @@ class MosekTaskRuntime:
                 "elastic_up[%s]" % safe(row_labels[int(row)], "row%d" % int(row)),
             )
 
-    def phase_one(self, active_names, point, key_label="", diag_groups=8):
+    def recover_via_feasibility(self, key_label):
+        """Two-phase simplex on the ORIGINAL task after a certified infeasibility.
+
+        MOSEK can certify a badly scaled but feasible LP infeasible (false for
+        every dumped subproblem checked). Phase 1 solves the same rows and
+        bounds with a zero objective by presolve-free primal simplex (27 s
+        cold on a 670k-row subproblem, against more than ten minutes for the
+        1.1M-column elastic Phase-I LP); phase 2 restores the real objective
+        and continues from that feasible basis (~3 min). Returns True when an
+        optimal solution of the original LP is selected. Otherwise the
+        objective is restored and the caller may run the elastic Phase-I.
+        The task is flagged dirty, so ``end_trial`` disposes it.
+        """
+        import logging
+
+        log = logging.getLogger(__name__)
+        task = self.task
+        n_var = task.getnumvar()
+        c = np.asarray(task.getc(), dtype=float)
+        cfix = float(task.getcfix())
+        sense = task.getobjsense()
+        self._dirty = True
+        feasible = False
+        try:
+            task.putclist(list(range(n_var)), [0.0] * n_var)
+            task.putcfix(0.0)
+            self.set_stage_params({
+                "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+                "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                "MSK_DPAR_OPTIMIZER_MAX_TIME": os.getenv(
+                    "GRIDPATH_BENDERS_FEASIBILITY_SECONDS", "600"),
+            })
+            feasible = self.optimize(mixed_integer=False)
+        finally:
+            task.putclist(list(range(n_var)), list(c))
+            task.putcfix(cfix)
+            task.putobjsense(sense)
+        if not feasible:
+            log.warning(
+                "Feasibility LP of %s did not solve (%s).",
+                key_label, self.status_summary(),
+            )
+            return False
+        self.set_stage_params({
+            "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+            "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+            "MSK_DPAR_OPTIMIZER_MAX_TIME": os.getenv(
+                "GRIDPATH_BENDERS_RECOVER_SECONDS", "1200"),
+        })
+        if self.optimize(mixed_integer=False):
+            log.warning(
+                "Native LP for %s: the original LP is feasible; it was solved "
+                "by primal simplex from a feasible basis (zero-objective "
+                "feasibility LP first): the MOSEK infeasibility certificate "
+                "was FALSE.", key_label,
+            )
+            return True
+        log.warning(
+            "Native LP for %s is feasible but the real objective did not "
+            "solve in time (%s).", key_label, self.status_summary(),
+        )
+        return False
+
+    def _dump_failed_phase_one(self, key_label, file_name="phase_one_failed.task"):
+        """Write the loaded task (it holds the fixed linking values) once."""
+        task_path = getattr(self, "task_path", None)
+        if os.environ.get("GRIDPATH_BENDERS_PHASE1_DUMP", "1") == "0" or not task_path:
+            return
+        import logging
+
+        path = os.path.join(os.path.dirname(task_path), file_name)
+        try:
+            if not os.path.exists(path):
+                self.task.writedata(path)
+                logging.getLogger(__name__).warning(
+                    "Wrote the failed Phase-I task of %s to %s", key_label, path
+                )
+        except Exception as error:  # noqa: BLE001 - diagnostic only
+            logging.getLogger(__name__).warning(
+                "Could not write the failed Phase-I task: %r", error
+            )
+
+    def _recover_feasible_lp(self, n_var, n_slack, objective, key_label):
+        """Finish the LP from the Phase-I basis once Phase-I found zero violation.
+
+        MOSEK can certify a badly scaled but feasible LP infeasible (the
+        certificate was false for every dumped subproblem checked: the elastic
+        task solves with all slacks at zero). The Phase-I optimum is a feasible
+        point and its basis is primal feasible, so fixing the slacks at zero,
+        restoring the real objective and continuing with the primal simplex is
+        the second phase of a two-phase simplex. It took ~2 minutes where cold
+        simplex solves ran for hours. Returns True when an optimal solution of
+        the original LP is selected on the task.
+        """
+        import logging
+
+        mosek = self.mosek
+        task = self.task
+        task.putvarboundsliceconst(n_var, n_var + n_slack, mosek.boundkey.fx, 0.0, 0.0)
+        c, cfix, sense = objective
+        task.putcslice(0, n_var, c)
+        task.putcslice(n_var, n_var + n_slack, np.zeros(n_slack))
+        task.putcfix(cfix)
+        task.putobjsense(sense)
+        limit = os.getenv("GRIDPATH_BENDERS_RECOVER_SECONDS", "1200")
+        for label, optimizer in (
+            # Interior point first: warm-started from the Phase-I basis the
+            # simplex methods return a false certificate again (subproblems 26,
+            # 33, 48 and 49 each lost two attempts), while it solved them.
+            ("interior point", "MSK_OPTIMIZER_INTPNT"),
+            ("primal simplex", "MSK_OPTIMIZER_PRIMAL_SIMPLEX"),
+            ("dual simplex", "MSK_OPTIMIZER_DUAL_SIMPLEX"),
+        ):
+            self.set_stage_params({
+                "MSK_IPAR_OPTIMIZER": optimizer,
+                "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+            })
+            if self.optimize(mixed_integer=False):
+                logging.getLogger(__name__).warning(
+                    "Native Phase-I for %s found zero violation; the original LP "
+                    "was solved from the Phase-I basis (%s, slacks fixed at 0): "
+                    "the MOSEK infeasibility certificate was FALSE.",
+                    key_label, label,
+                )
+                return True
+            logging.getLogger(__name__).warning(
+                "Recovery of %s with %s failed (%s).",
+                key_label, label, self.status_summary(),
+            )
+        self._dump_failed_phase_one(key_label)
+        return False
+
+    def phase_one(self, active_names, point, key_label="", diag_groups=8,
+                  recover=False, only_rows=None, row_weights=None,
+                  linking_values=None):
         """Native Phase-I on the loaded task (replaces the Pyomo restoration).
 
         The loaded task must be an LP whose linking rows are already fixed at
@@ -854,16 +1079,33 @@ class MosekTaskRuntime:
             is_linking[int(row)] = True
         has_lower &= ~is_linking
         has_upper &= ~is_linking
+        if only_rows is not None:
+            # Light Phase-I: only these rows may be violated (the policy
+            # allocation rows); every other row stays exact, so a nonzero
+            # optimum is the violation the allocations cannot absorb.
+            subset = np.zeros(n_con, dtype=bool)
+            subset[np.asarray(only_rows, dtype=np.int64)] = True
+            has_lower &= subset
+            has_upper &= subset
 
         magnitude = np.maximum.reduce([
             np.ones(n_con),
             np.where(np.isfinite(lower), np.abs(lower), 0.0),
             np.where(np.isfinite(upper), np.abs(upper), 0.0),
         ])
-        weight = 1.0 / magnitude
         # MOSEK reports ABSOLUTE violations. Rows here reach 1e9, so a 2e-4
         # violation is 2e-13 relative; scale the sanity limit by the rows.
         row_scale = float(magnitude.max()) if magnitude.size else 1.0
+        if linking_values is not None:
+            # A row with a zero right-hand side that carries a fixed linking
+            # column (a policy allocation of 1e10, a capacity times a rate) is
+            # as large as that column, not 1: unweighted, such rows produced
+            # violations of 3.9e10 and Phase-I cuts of 1e11.
+            magnitude = np.maximum(magnitude, self._carried_activity(linking_values))
+        weight = 1.0 / magnitude
+        if only_rows is not None and row_weights is not None:
+            weight[np.asarray(only_rows, dtype=np.int64)] = row_weights
+        scaled_slacks = only_rows is not None
 
         rows_p = np.flatnonzero(has_lower)
         rows_n = np.flatnonzero(has_upper)
@@ -872,6 +1114,10 @@ class MosekTaskRuntime:
             return None
 
         # Replace the objective by the total weighted slack.
+        saved_objective = (
+            np.asarray(task.getc(), dtype=float), float(task.getcfix()),
+            task.getobjsense(),
+        ) if recover else None
         task.putcslice(0, n_var, np.zeros(n_var))
         task.putcfix(0.0)
         task.putobjsense(mosek.objsense.minimize)
@@ -879,78 +1125,231 @@ class MosekTaskRuntime:
         task.putvarboundsliceconst(n_var, n_var + n_p + n_n, bk.lo, 0.0, 0.0)
         cols_p = np.arange(n_var, n_var + n_p)
         cols_n = np.arange(n_var + n_p, n_var + n_p + n_n)
-        cost = np.concatenate([weight[rows_p], weight[rows_n]])
+        if scaled_slacks:
+            # Slack columns in relative units: unit cost, coefficient equal to
+            # the row's scale. Weights down to 3e-11 as costs sat below the
+            # solver's dual tolerance and failed the certificate check.
+            cost = np.ones(n_p + n_n)
+            coef_p, coef_n = 1.0 / weight[rows_p], -1.0 / weight[rows_n]
+        else:
+            cost = np.concatenate([weight[rows_p], weight[rows_n]])
+            coef_p, coef_n = np.ones(n_p), -np.ones(n_n)
         task.putcslice(n_var, n_var + n_p + n_n, cost)
         if n_p:
-            task.putaijlist(_i32(rows_p), _i32(cols_p), np.ones(n_p, dtype=np.float64))
+            task.putaijlist(_i32(rows_p), _i32(cols_p), coef_p.astype(np.float64))
         if n_n:
-            task.putaijlist(_i32(rows_n), _i32(cols_n), -np.ones(n_n, dtype=np.float64))
+            task.putaijlist(_i32(rows_n), _i32(cols_n), coef_n.astype(np.float64))
 
-        self.set_stage_params({})
+        light = only_rows is not None
+        self.set_stage_params(
+            {
+                # Dual simplex with a tight dual tolerance: the primal simplex
+                # gave a certificate with dual violations of 1.2e-4 for most
+                # subproblems (a second solve with the dual simplex was then
+                # needed) and its tail took 471 s, which set the length of
+                # every iteration.
+                "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_DUAL_SIMPLEX",
+                "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                "MSK_DPAR_BASIS_TOL_S": "1e-9",
+                "MSK_DPAR_OPTIMIZER_MAX_TIME": os.getenv(
+                    "GRIDPATH_BENDERS_FEASIBILITY_SECONDS", "600"),
+            }
+            if light else {}
+        )
+        self.phase_one_recovered = False
+        keep_task = False
         try:
-            if not self.optimize(mixed_integer=False):
+            solved = self.optimize(mixed_integer=False)
+            if not solved and light:
+                # A stalled or time-capped simplex (subproblem 14 hit the cap
+                # and went to the hour-long Pyomo fallback): try the other
+                # algorithms before giving up.
+                limit = os.getenv("GRIDPATH_BENDERS_FEASIBILITY_SECONDS", "600")
+                for label, params in (
+                    ("primal simplex", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }),
+                    ("interior point", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_INTPNT",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_FREE",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }),
+                ):
+                    logging.getLogger(__name__).warning(
+                        "Native Phase-I for %s did not solve (%s); retrying "
+                        "with %s.", key_label, self.status_summary(), label,
+                    )
+                    self.set_stage_params(params)
+                    solved = self.optimize(mixed_integer=False)
+                    if solved:
+                        break
+            if not solved:
                 logging.getLogger(__name__).warning(
                     "Native Phase-I for %s did not solve to optimality (%s).",
                     key_label, self.status_summary(),
                 )
+                self._dump_failed_phase_one(key_label)
                 return None
             sol = self.solution_type
+            if recover:
+                try:
+                    phase_one_value = float(task.getprimalobj(sol))
+                except Exception:
+                    phase_one_value = math.inf
+                if phase_one_value <= float(os.getenv(
+                    "GRIDPATH_BENDERS_RECOVER_SLACK", "1e-3"
+                )):
+                    phase_one_cost = np.concatenate([np.zeros(n_var), cost])
+                    if self._recover_feasible_lp(
+                        n_var, n_p + n_n, saved_objective, key_label
+                    ):
+                        self.phase_one_recovered = True
+                        self._dirty = True
+                        keep_task = True
+                        return None
+                    # Not solvable with zero slack after all: put the Phase-I
+                    # problem back and carry on with the cut.
+                    task.putvarboundsliceconst(
+                        n_var, n_var + n_p + n_n, bk.lo, 0.0, 0.0
+                    )
+                    task.putcslice(0, n_var + n_p + n_n, phase_one_cost)
+                    task.putobjsense(mosek.objsense.minimize)
+                    self.set_stage_params({
+                        "MSK_IPAR_OPTIMIZER": self.base_params.get(
+                            "MSK_IPAR_OPTIMIZER", "MSK_OPTIMIZER_FREE"),
+                        "MSK_IPAR_PRESOLVE_USE": self.base_params.get(
+                            "MSK_IPAR_PRESOLVE_USE", "MSK_PRESOLVE_MODE_FREE"),
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": self.base_params.get(
+                            "MSK_DPAR_OPTIMIZER_MAX_TIME", "-1.0"),
+                    })
+                    if not self.optimize(mixed_integer=False):
+                        return None
+                    sol = self.solution_type
             # MOSEK exposes the primal/dual objectives and feasibility
             # violations for a selected solution. Never substitute the primal
             # objective when the dual objective is unavailable: the cut
             # intercept must come from the same dual solution as its slopes.
-            try:
-                primal = float(task.getprimalobj(sol))
-                solution_info = task.getsolutioninfo(sol)
-                dual = float(task.getdualobj(sol))
-                if len(solution_info) < 11:
-                    raise ValueError(
-                        "MOSEK returned incomplete solution-quality data"
+            def _certificate(solution_):
+                try:
+                    primal_ = float(task.getprimalobj(solution_))
+                    solution_info = task.getsolutioninfo(solution_)
+                    dual_ = float(task.getdualobj(solution_))
+                    if len(solution_info) < 11:
+                        raise ValueError(
+                            "MOSEK returned incomplete solution-quality data"
+                        )
+                    reported_primal = float(solution_info[0])
+                    primal_violations = [
+                        float(solution_info[index]) for index in (1, 2, 3, 4)
+                    ]
+                    reported_dual = float(solution_info[6])
+                    dual_violations = [
+                        float(solution_info[index]) for index in (7, 8, 9, 10)
+                    ]
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        "Native Phase-I for %s could not read MOSEK's "
+                        "primal/dual certificate: %s.", key_label, error,
                     )
-                reported_primal = float(solution_info[0])
-                primal_violations = [
-                    float(solution_info[index]) for index in (1, 2, 3, 4)
-                ]
-                reported_dual = float(solution_info[6])
-                dual_violations = [
-                    float(solution_info[index]) for index in (7, 8, 9, 10)
-                ]
-            except Exception as error:
-                logging.getLogger(__name__).warning(
-                    "Native Phase-I for %s could not read MOSEK's primal/dual "
-                    "certificate: %s.", key_label, error,
-                )
+                    return None
+                if not all(math.isfinite(value) for value in (
+                    primal_, reported_primal, dual_, reported_dual,
+                    *primal_violations, *dual_violations,
+                )):
+                    logging.getLogger(__name__).warning(
+                        "Native Phase-I for %s returned non-finite objective "
+                        "or solution-quality data.", key_label,
+                    )
+                    return None
+                scale_ = max(1.0, abs(primal_), abs(dual_))
+                gap_ = abs(primal_ - dual_) / max(1.0, abs(primal_))
+                if gap_ > float(os.getenv("GRIDPATH_BENDERS_PHASE1_GAP_TOL", "1e-4")):
+                    # Subproblem 40: primal 0, dual -2.6. Never accept it; the
+                    # retries with other algorithms get their chance.
+                    logging.getLogger(__name__).warning(
+                        "Native Phase-I for %s: primal objective %.6g and dual "
+                        "objective %.6g disagree.", key_label, primal_, dual_,
+                    )
+                    return None
+                tolerance_ = float(os.getenv(
+                    "GRIDPATH_BENDERS_PHASE1_CERT_TOL", "1e-6"
+                ))
+                if (
+                    abs(primal_ - reported_primal) > tolerance_ * scale_
+                    or abs(dual_ - reported_dual) > tolerance_ * scale_
+                    or max(primal_violations) > max(
+                        float(os.getenv(
+                            "GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL", "1e-4")),
+                        1e-8 * row_scale,
+                    )
+                    or max(dual_violations) > float(os.getenv(
+                        "GRIDPATH_BENDERS_PHASE1_DUAL_TOL", "1e-4"
+                    ))
+                ):
+                    logging.getLogger(__name__).warning(
+                        "Native Phase-I for %s: MOSEK solution certificate "
+                        "violations exceed tolerance (primal %.3g, dual %.3g).",
+                        key_label, max(primal_violations),
+                        max(dual_violations),
+                    )
+                    return None
+                return primal_, dual_
+
+            certificate = _certificate(sol)
+            if certificate is None:
+                # Other settings usually give a clean certificate for the same
+                # Phase-I optimum (the light Phase-I's first certificate failed
+                # on dual violations of 1.2e-4 for most subproblems).
+                limit = os.getenv("GRIDPATH_BENDERS_FEASIBILITY_SECONDS", "600")
+                for label, params in (
+                    ("dual simplex", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_DUAL_SIMPLEX",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                        "MSK_DPAR_BASIS_TOL_S": "1e-9",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }) if not light else
+                    ("primal simplex", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                        "MSK_DPAR_BASIS_TOL_S": "1e-9",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }),
+                    ("primal simplex, tight dual tolerance", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+                        "MSK_DPAR_BASIS_TOL_S": "1e-10",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }),
+                    ("interior point, tight tolerances", {
+                        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_INTPNT",
+                        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_FREE",
+                        "MSK_DPAR_INTPNT_TOL_PFEAS": "1e-10",
+                        "MSK_DPAR_INTPNT_TOL_DFEAS": "1e-10",
+                        "MSK_DPAR_INTPNT_TOL_REL_GAP": "1e-10",
+                        "MSK_DPAR_OPTIMIZER_MAX_TIME": limit,
+                    }),
+                ):
+                    self.set_stage_params(params)
+                    if not self.optimize(mixed_integer=False):
+                        continue
+                    sol = self.solution_type
+                    certificate = _certificate(sol)
+                    if certificate is not None:
+                        logging.getLogger(__name__).warning(
+                            "Native Phase-I for %s: clean certificate with "
+                            "%s.", key_label, label,
+                        )
+                        break
+            if certificate is None:
+                self._dump_failed_phase_one(key_label)
                 return None
-            if not all(math.isfinite(value) for value in (
-                primal, reported_primal, dual, reported_dual,
-                *primal_violations, *dual_violations,
-            )):
-                logging.getLogger(__name__).warning(
-                    "Native Phase-I for %s returned non-finite objective or "
-                    "solution-quality data.", key_label,
-                )
-                return None
+            primal, dual = certificate
             cert_scale = max(1.0, abs(primal), abs(dual))
             cert_tol = float(os.getenv(
                 "GRIDPATH_BENDERS_PHASE1_CERT_TOL", "1e-6"
             ))
-            if (
-                abs(primal - reported_primal) > cert_tol * cert_scale
-                or abs(dual - reported_dual) > cert_tol * cert_scale
-                or max(primal_violations) > max(
-                    float(os.getenv("GRIDPATH_BENDERS_PHASE1_PRIMAL_TOL", "1e-4")),
-                    1e-8 * row_scale,
-                )
-                or max(dual_violations) > float(os.getenv(
-                    "GRIDPATH_BENDERS_PHASE1_DUAL_TOL", "1e-4"
-                ))
-            ):
-                logging.getLogger(__name__).warning(
-                    "Native Phase-I for %s: MOSEK solution certificate "
-                    "violations exceed tolerance (primal %.3g, dual %.3g).",
-                    key_label, max(primal_violations), max(dual_violations),
-                )
-                return None
             if not (math.isfinite(primal) and math.isfinite(dual)):
                 return None
             # Within solver tolerance the two objectives are equal; use the
@@ -1014,15 +1413,20 @@ class MosekTaskRuntime:
                     self._log_phase_one_diagnostic(
                         key_label, intercept,
                         np.asarray(_retry_read(task.getxx, sol), dtype=float),
-                        n_var, n_con, rows_p, rows_n, weight, lambdas, diag_groups,
+                        n_var, n_con, rows_p, rows_n,
+                        np.ones_like(weight) if scaled_slacks else weight,
+                        lambdas, diag_groups,
                     )
                 except Exception as error:  # diagnostic only
                     logging.getLogger(__name__).warning(
                         "Phase-I diagnostic failed for %s: %s", key_label, error
                     )
         finally:
-            # The task now carries the elastic LP; never reuse it.
-            self.close()
+            # The task now carries the elastic LP; never reuse it. (After a
+            # recovery the caller still reads the solution, and end_trial()
+            # disposes the task.)
+            if not keep_task:
+                self.close()
 
         cut_scale = max(1.0, 1.0 / intercept)
         scaled = {n: v * cut_scale for n, v in lambdas.items()}

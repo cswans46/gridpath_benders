@@ -154,11 +154,12 @@ def test_mosek_master_retries_bound_violation_without_expanding_caps(
         assert plan.planning_cost == 0
         assert bound == recovery_call
         assert len(solver.calls) == recovery_call
-    assert solver.calls[1][0]["MSK_DPAR_INTPNT_TOL_PFEAS"] == "1e-10"
-    assert solver.calls[1][1]
+    assert solver.calls[1][0]["MSK_IPAR_OPTIMIZER"] == "MSK_OPTIMIZER_FREE_SIMPLEX"
+    assert not solver.calls[1][1]
     if len(solver.calls) == 3:
-        assert solver.calls[2][0]["MSK_IPAR_OPTIMIZER"] == "MSK_OPTIMIZER_PRIMAL_SIMPLEX"
-        assert not solver.calls[2][1]
+        assert solver.calls[2][0]["MSK_DPAR_INTPNT_TOL_PFEAS"] == "1e-10"
+        assert solver.calls[2][0]["MSK_IPAR_OPTIMIZER"] == "MSK_OPTIMIZER_INTPNT"
+        assert solver.calls[2][1]
     assert solver.options == original_options
     assert solver._benders_interior_point
     assert model.x.bounds == (0, 1)

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from copy import deepcopy
 from collections import deque
+import contextlib
 import os
 import math
 import time
@@ -432,6 +433,42 @@ def _dispatch_window(keys, make_message, window, input_queues, output_queues, wo
     return {key: results[key] for key in keys}
 
 
+@contextlib.contextmanager
+def _simplex_master(optimiser):
+    """Solve the master with simplex (a vertex, no interior-point noise).
+
+    The interior-point master without crossover returned values 0.03 below a
+    zero lower bound, stalled (``trm_stall``) and issued Farkas certificates on
+    plain capacity-group rows inside thin trust-region boxes. Simplex returns
+    a basic solution that satisfies bounds and rows exactly. Only MOSEK is
+    switched; options and the interior-point flag are always restored.
+    ``GRIDPATH_BENDERS_TRUST_MASTER_METHOD=interior`` keeps the old behaviour.
+    """
+    name = str(getattr(optimiser, "name", "")).lower()
+    if (
+        "mosek" not in name
+        or not hasattr(optimiser, "options")
+        or os.getenv("GRIDPATH_BENDERS_TRUST_MASTER_METHOD", "simplex").lower()
+        == "interior"
+    ):
+        yield
+        return
+    keys = ("MSK_IPAR_OPTIMIZER",)
+    saved = {k: optimiser.options[k] for k in keys if k in optimiser.options}
+    interior_point = getattr(optimiser, "_benders_interior_point", False)
+    optimiser.options["MSK_IPAR_OPTIMIZER"] = "MSK_OPTIMIZER_FREE_SIMPLEX"
+    optimiser._benders_interior_point = False
+    try:
+        yield
+    finally:
+        for k in keys:
+            if k in saved:
+                optimiser.options[k] = saved[k]
+            else:
+                optimiser.options.pop(k, None)
+        optimiser._benders_interior_point = interior_point
+
+
 def _solve_trust_region_master(
     planning_problem, planning_variable_names, planning_variables, center,
     radius, optimiser, fallback, required_variables,
@@ -444,11 +481,25 @@ def _solve_trust_region_master(
     of the evaluated plans grew from 1e14 to 1e21 in the Dec 10 run). Each
     continuous planning variable is restricted to ``center +- radius * scale``
     with scale = max(|center|, 1% of the mean |center| of its variable
-    family), so variables at zero can still move. The box is enlarged x4 when
-    the master is infeasible in it; bounds and the cap strategy are always
-    restored. ``fallback`` is returned if no box works.
+    family, GRIDPATH_BENDERS_TRUST_MIN_SCALE), so variables at zero can still
+    move (a box 1e-6 wide around a centre that satisfies the rows only to
+    1e-6 is numerically infeasible). The box is enlarged x4 when the master is
+    infeasible in it; bounds and the cap strategy are always restored.
+    ``fallback`` is returned if no box works.
     """
+    with _simplex_master(optimiser):
+        return _solve_trust_region_master_box(
+            planning_problem, planning_variable_names, planning_variables,
+            center, radius, optimiser, fallback, required_variables,
+        )
+
+
+def _solve_trust_region_master_box(
+    planning_problem, planning_variable_names, planning_variables, center,
+    radius, optimiser, fallback, required_variables,
+):
     log = logging.getLogger(__name__)
+    min_scale = float(os.getenv("GRIDPATH_BENDERS_TRUST_MIN_SCALE", "1.0"))
     family_values = {}
     for var in planning_variables:
         value = center.values.get(var.name)
@@ -472,7 +523,7 @@ def _solve_trust_region_master(
                 scale = max(
                     abs(value),
                     family_floor.get(var.name.split("[")[0], 0.0),
-                    1e-6,
+                    min_scale,
                 )
                 new_lower = value - radius * scale
                 new_upper = value + radius * scale
@@ -518,13 +569,16 @@ def _solve_trust_region_master(
     return _damped_step(center, fallback, planning_variables, 0.25)
 
 
-def _damped_step(center, target, planning_variables, fraction):
+def _damped_step(center, target, planning_variables, fraction,
+                 note="No trust-region master could be solved"):
     """Point ``center + fraction * (target - center)`` for continuous variables.
 
-    Used when no trust-region master could be solved: the plain master optimum
-    ``target`` is an extreme point of the caps (it produced recourse costs of
-    1e21 and an access violation in the native solver), so only a fraction of
-    the step towards it is taken. The result stays inside the original bounds.
+    Used for the in-out step, and when no trust-region master could be solved:
+    the plain master optimum ``target`` is an extreme point of the caps (it
+    produced recourse costs of 1e21 and an access violation in the native
+    solver), so only a fraction of the step towards it is taken. Both end
+    points satisfy the master's rows and bounds, hence so does the result,
+    which stays inside the original bounds.
     """
     blended = deepcopy(target)
     log = logging.getLogger(__name__)
@@ -542,9 +596,9 @@ def _damped_step(center, target, planning_variables, fraction):
         blended.values[var.name] = value_
         moved += 1
     log.warning(
-        "No trust-region master could be solved; taking %.0f%% of the step "
+        "%s; taking %.0f%% of the step "
         "towards the plain master optimum for %d variable(s).",
-        100 * fraction, moved,
+        note, 100 * fraction, moved,
     )
     return blended
 
@@ -1217,6 +1271,7 @@ def _benders_impl(
     }
 
     djc_seeds = []
+    planning_problem._benders_dump_dir = scenario_directory
     trust_state = {"best": math.inf, "center": None, "radius": None}
     # Seeded start (--benders_seed_plan): project a sensible plan onto the
     # master's feasible set and evaluate it first, so the first cuts are
@@ -1273,16 +1328,29 @@ def _benders_impl(
         # ---------------------------------------------------------
 
         _iteration_planning_sol = planning_sol
-        # Elastic allocations (relatively complete recourse): in the first
-        # iterations the allocation-dependent rows may be violated at a
-        # penalty that grows geometrically. None = strict constraints.
+        # Relatively complete recourse for the policy allocations. Default
+        # ("phase1"): a day that cannot meet its allocation sends a normalised
+        # feasibility cut from a Phase-I that relaxes only the allocation rows
+        # (a violation is a fraction of the row's own scale). The older
+        # "penalty" mode lets those rows be violated at a price in the first
+        # iterations; the price made the recourse cost 99.9 % penalty (1e19)
+        # and the cuts numerically unusable.
+        _allocation_mode = os.getenv(
+            "GRIDPATH_BENDERS_ALLOCATION_RECOURSE", "phase1"
+        ).lower()
         _elastic_penalty = None
-        if setup.get("ElasticAllocations", False) and k < int(
-            setup.get("ElasticIterations", 10)
+        if (
+            setup.get("ElasticAllocations", False)
+            and _allocation_mode == "penalty"
+            and k < int(setup.get("ElasticIterations", 10))
         ):
             _elastic_penalty = float(setup.get("ElasticPenalty", 1.0)) * (
                 float(setup.get("ElasticGrowth", 1.0)) ** k
             )
+        _allocation_phase_one = bool(
+            setup.get("ElasticAllocations", False)
+            and _allocation_mode == "phase1"
+        )
         try:
             subop_sol = _dispatch_window(
                 worker_keys,
@@ -1296,6 +1364,7 @@ def _benders_impl(
                     "operational_discrete_method": "pj_relax",
                     "master_integrality_restored": False,
                     "elastic_penalty": _elastic_penalty,
+                    "allocation_phase_one": _allocation_phase_one,
                 },
                 worker_batch_size,
                 input_queues,
@@ -1867,7 +1936,10 @@ def _benders_impl(
                     # the infeasible subproblems (the cost of the feasible ones
                     # is not comparable with it).
                     infeasible_slacks = [
-                        float(result.get("cut_cost", result["op_cost"]))
+                        float(result.get(
+                            "restoration_slack",
+                            result.get("cut_cost", result["op_cost"]),
+                        ))
                         for result in subop_sol.values()
                         if not result.get("feasible", True)
                     ]
@@ -1881,6 +1953,10 @@ def _benders_impl(
                     measure = sum(infeasible_slacks) + sum(elastic_violations)
                     if trust_state["radius"] is None:
                         trust_state["radius"] = trust_radius
+                    if trust_state.get("step") is None:
+                        trust_state["step"] = float(
+                            os.getenv("GRIDPATH_BENDERS_INOUT_STEP", "0.5")
+                        )
                     if measure < trust_state["best"]:
                         # Serious step: recentre on this plan and grow the box.
                         trust_state["best"] = measure
@@ -1888,6 +1964,7 @@ def _benders_impl(
                         trust_state["radius"] = min(
                             trust_state["radius"] * 1.5, 4.0 * trust_radius
                         )
+                        trust_state["step"] = min(1.0, trust_state["step"] * 1.5)
                     else:
                         # Null step: keep the best centre, shrink the box (not
                         # below 20 % of the setting: a very thin box made the
@@ -1895,27 +1972,86 @@ def _benders_impl(
                         trust_state["radius"] = max(
                             trust_state["radius"] * 0.7, 0.2 * trust_radius
                         )
+                        trust_state["step"] = max(0.1, trust_state["step"] * 0.7)
+                    stabilization_mode = os.getenv(
+                        "GRIDPATH_BENDERS_STABILIZATION", "project"
+                    ).lower()
+                    inout = stabilization_mode != "box"
                     print(
                         "Feasibility phase: {} infeasible subproblem(s), "
                         "{} with elastic violation (total {:.6g}, max {:.6g}), "
-                        "measure {:.6g} (best {:.6g}); trust radius {:.3g}.".format(
+                        "measure {:.6g} (best {:.6g}); {}.".format(
                             len(infeasible_slacks),
                             sum(1 for v in elastic_violations if v > 1e-6),
                             sum(elastic_violations),
                             max(elastic_violations, default=0.0),
-                            measure, trust_state["best"], trust_state["radius"],
+                            measure, trust_state["best"],
+                            stabilization_mode + (
+                                " step {:.3g}".format(trust_state["step"])
+                                if stabilization_mode == "inout" else ""
+                            ) if inout else
+                            "trust radius {:.3g}".format(trust_state["radius"]),
                         )
                     )
-                    planning_sol = _solve_trust_region_master(
-                        planning_problem,
-                        planning_variable_names,
-                        stabilization_variables,
-                        trust_state["center"],
-                        trust_state["radius"],
-                        optimiser,
-                        planning_sol,
-                        required_planning_variable_names,
-                    )
+                    projected_sol = None
+                    if stabilization_mode == "project":
+                        # Closest point (weighted L1) of the master's feasible
+                        # set, cuts included, to the best evaluated plan. The
+                        # segment towards the master optimum left the cuts'
+                        # region and raised the violation 100-fold at a 10 %
+                        # step; the projection moves only as far as the cuts
+                        # require.
+                        centre_targets = {
+                            name: float(trust_state["center"].values[name])
+                            for name in seen_continuous
+                            if name in trust_state["center"].values
+                            and math.isfinite(
+                                float(trust_state["center"].values[name]))
+                            and planning_problem.find_component(name) is not None
+                            and not planning_problem.find_component(name).fixed
+                        }
+                        with _simplex_master(optimiser):
+                            projected, projection_note = project_onto_master(
+                                planning_problem, optimiser, centre_targets,
+                            )
+                        if projected:
+                            projected_sol = process_planning_sol(
+                                planning_problem,
+                                planning_variable_names,
+                                required_variables=required_planning_variable_names,
+                            )
+                            print("Projected the best plan onto the master "
+                                  "(%s)." % projection_note)
+                        else:
+                            logger.warning(
+                                "Projection of the best plan failed (%s); "
+                                "using an in-out step.", projection_note,
+                            )
+                    if projected_sol is not None:
+                        planning_sol = projected_sol
+                    elif inout:
+                        # In-out stabilisation: the next plan lies on the
+                        # segment from the best evaluated plan to the master
+                        # optimum. Both end points satisfy every master row and
+                        # bound, so the point does too; a box around the centre
+                        # was infeasible at every radius (zero-valued
+                        # capacities and new cuts conflict with it).
+                        planning_sol = _damped_step(
+                            trust_state["center"], planning_sol,
+                            stabilization_variables, trust_state["step"],
+                            note="In-out stabilisation",
+                        )
+                    else:
+                        planning_sol = _solve_trust_region_master(
+                            planning_problem,
+                            planning_variable_names,
+                            stabilization_variables,
+                            trust_state["center"],
+                            trust_state["radius"],
+                            optimiser,
+                            planning_sol,
+                            required_planning_variable_names,
+                        )
 
         planning_sol_hist.append(
             [   

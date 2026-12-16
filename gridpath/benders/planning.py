@@ -64,22 +64,24 @@ def _retry_master_bound_violation(
         raise initial_error
 
     attempts = (
+        # Simplex first: the interior-point master stalled (trm_stall) with
+        # tighter tolerances, while a basic solution meets bounds and rows
+        # exactly.
+        ("simplex", {
+            "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_FREE_SIMPLEX",
+        }),
         ("tighter interior-point feasibility", {
             "MSK_DPAR_INTPNT_TOL_PFEAS": "1e-10",
             "MSK_DPAR_INTPNT_TOL_DFEAS": "1e-10",
             "MSK_DPAR_INTPNT_CO_TOL_PFEAS": "1e-10",
             "MSK_DPAR_INTPNT_CO_TOL_DFEAS": "1e-10",
         }),
-        ("primal simplex", {
-            "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
-            "MSK_DPAR_BASIS_TOL_X": "1e-9",
-        }),
     )
     if any(
         not var.fixed and (var.is_integer() or var.is_binary())
         for var in instance.component_data_objects(Var, active=True)
     ):
-        attempts = attempts[:1]
+        attempts = attempts[1:]
     option_names = {name for _, options in attempts for name in options}
     saved_options = {
         name: optimiser.options[name]
@@ -93,8 +95,15 @@ def _retry_master_bound_violation(
                 "Master solution violates a variable bound: %s. "
                 "Re-solving the unchanged master with %s.", error, label,
             )
+            # Every attempt starts from the caller's options.
+            for name in option_names:
+                if name in saved_options:
+                    optimiser.options[name] = saved_options[name]
+                else:
+                    optimiser.options.pop(name, None)
+            optimiser._benders_interior_point = interior_point
             optimiser.options.update(options)
-            if label == "primal simplex":
+            if label == "simplex":
                 optimiser._benders_interior_point = False
             results = optimiser.solve(instance, tee=False)
             if (
@@ -266,11 +275,34 @@ def solve_planning_problem(
         failed_master_path = os.environ.get(
             "GRIDPATH_BENDERS_FAILURE_LP"
         )
-        if failed_master_path:
-            instance.write(
-                failed_master_path,
-                io_options={"symbolic_solver_labels": True},
+        dump_dir = getattr(instance, "_benders_dump_dir", None)
+        if (
+            not failed_master_path
+            and dump_dir
+            and os.getenv("GRIDPATH_BENDERS_MASTER_DUMP", "1") != "0"
+        ):
+            # Written next to the other Benders dumps, once per kind: a master
+            # that fails only inside a trust-region box is named separately
+            # from one that fails with its plain bounds.
+            boxed = getattr(instance, "_benders_cap_strategy", "") == "trust_region"
+            candidate = os.path.join(
+                dump_dir,
+                "master_failed_trust_region.lp" if boxed else "master_failed.lp",
             )
+            if not os.path.exists(candidate):
+                failed_master_path = candidate
+        if failed_master_path:
+            try:
+                instance.write(
+                    failed_master_path,
+                    io_options={"symbolic_solver_labels": True},
+                )
+                logger.warning(
+                    "Wrote the failed master (%s, %s) to %s.",
+                    status, termination, failed_master_path,
+                )
+            except Exception as error:  # noqa: BLE001 - diagnostic only
+                logger.warning("Could not write the failed master: %r", error)
         raise RuntimeError(
             f"Planning problem failed.\n"
             f"Status: {status}\n"

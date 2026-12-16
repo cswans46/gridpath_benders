@@ -414,6 +414,19 @@ def test_native_phase_one_rejects_bad_dual_certificate(monkeypatch):
     assert runtime.phase_one(["x"], {"x": 3.0}) is None
 
 
+def test_native_phase_one_rejects_primal_dual_disagreement_after_retries(monkeypatch):
+    # Subproblem 40 returned primal 0 and dual -2.6: never a usable cut.
+    monkeypatch.setenv("GRIDPATH_BENDERS_PHASE1_DIAG", "0")
+    runtime = _phase_one_runtime(_FakeMosekTask(dual=-0.6))
+    solves = []
+    runtime.optimize = lambda mixed_integer=False: (
+        solves.append(1) or setattr(runtime, "solution_type", "bas") or True
+    )
+
+    assert runtime.phase_one(["x"], {"x": 3.0}) is None
+    assert len(solves) == 4  # first solve plus the three retry algorithms
+
+
 class _FakeMosekMip:
     class solsta:
         integer_optimal = "integer_optimal"
@@ -690,3 +703,151 @@ def test_mip_incumbent_command_rejects_elastic_mode():
     assert result == {
         "error": "MIP_INCUMBENT failed for sub: MIP_INCUMBENT does not support elastic mode."
     }
+
+
+def _real_mosek_runtime():
+    mosek = pytest.importorskip("mosek")
+    try:
+        env = mosek.Env()
+        task = env.Task()
+    except Exception as error:  # no licence on this machine
+        pytest.skip("MOSEK unavailable: %r" % error)
+    # max 2x + y  s.t.  x + y <= 4,  x = 1 (linking row)
+    task.appendvars(2)
+    task.appendcons(2)
+    task.putvarboundsliceconst(0, 2, mosek.boundkey.lo, 0.0, 0.0)
+    task.putaijlist([0, 0, 1], [0, 1, 0], [1.0, 1.0, 1.0])
+    task.putconbound(0, mosek.boundkey.up, -1e30, 4.0)
+    task.putconbound(1, mosek.boundkey.fx, 1.0, 1.0)
+    task.putclist([0, 1], [2.0, 1.0])
+    task.putobjsense(mosek.objsense.maximize)
+    metadata = {
+        "objective_scale": 1.0,
+        "linking_rows": {"x": 1},
+        "linking_columns": {"x": 0},
+        "linking_bounds": {"x": (0.0, None)},
+        "integer_columns": {},
+        "native_bounds": {},
+    }
+    runtime = MosekTaskRuntime("unused.task", metadata, env=env,
+                               mosek_module=mosek, task=task)
+    return env, runtime
+
+
+def test_phase_one_recovers_the_original_lp_when_violation_is_zero(monkeypatch):
+    monkeypatch.setenv("GRIDPATH_BENDERS_PHASE1_DIAG", "0")
+    env, runtime = _real_mosek_runtime()
+
+    cut = runtime.phase_one(["x"], {"x": 1.0}, recover=True)
+
+    assert cut is None
+    assert runtime.phase_one_recovered
+    assert runtime.task is not None
+    assert runtime.objective_value() == pytest.approx(5.0)
+    runtime.end_trial()
+    assert runtime.task is None
+
+
+def test_phase_one_returns_a_cut_when_the_lp_is_really_infeasible(monkeypatch):
+    monkeypatch.setenv("GRIDPATH_BENDERS_PHASE1_DIAG", "0")
+    env, runtime = _real_mosek_runtime()
+    # x = 5 violates x + y <= 4 by one unit.
+    runtime.task.putconbound(1, runtime.mosek.boundkey.fx, 5.0, 5.0)
+
+    cut = runtime.phase_one(["x"], {"x": 5.0}, recover=True)
+
+    assert not runtime.phase_one_recovered
+    assert cut is not None and not cut["feasible"]
+    assert cut["restoration_slack"] == pytest.approx(0.25, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("value", "bounds", "expected"),
+    [(3e-9, (0.0, 10.0), 0.0), (3e-9, (1e-9, 10.0), 3e-9), (2e-6, (0.0, 10.0), 2e-6)],
+)
+def test_native_linking_noise_is_snapped_to_zero_only_inside_bounds(
+    value, bounds, expected,
+):
+    runtime = object.__new__(MosekTaskRuntime)
+    runtime.linking_bounds = {"x": bounds}
+
+    assert runtime.clip_linking_value("x", value) == expected
+
+
+def _allocation_runtime(extra_row=False):
+    """max y  s.t.  y - a <= 0 (allocation row), a = 1 (linking), y >= 3."""
+    mosek = pytest.importorskip("mosek")
+    try:
+        env = mosek.Env()
+        task = env.Task()
+    except Exception as error:  # no licence on this machine
+        pytest.skip("MOSEK unavailable: %r" % error)
+    name = "PERFORMANCE_STANDARD_MW_ALLOCATION[z,2030,'1']"
+    task.appendvars(2)  # a, y
+    task.appendcons(4 if extra_row else 3)
+    task.putvarboundsliceconst(0, 2, mosek.boundkey.lo, -1e30, 0.0)
+    task.putvarboundsliceconst(0, 2, mosek.boundkey.fr, -1e30, 1e30)
+    entries = [(0, 1, 1.0), (0, 0, -1.0), (1, 0, 1.0), (2, 1, 1.0)]
+    task.putaijlist([e[0] for e in entries], [e[1] for e in entries],
+                    [e[2] for e in entries])
+    task.putconbound(0, mosek.boundkey.up, -1e30, 0.0)
+    task.putconbound(1, mosek.boundkey.fx, 1.0, 1.0)
+    task.putconbound(2, mosek.boundkey.lo, 3.0, 1e30)
+    if extra_row:  # y <= 2 outside the allocations makes the LP infeasible anyway
+        task.putaij(3, 1, 1.0)
+        task.putconbound(3, mosek.boundkey.up, -1e30, 2.0)
+    task.putclist([1], [1.0])
+    task.putobjsense(mosek.objsense.maximize)
+    metadata = {
+        "objective_scale": 1.0,
+        "linking_rows": {name: 1},
+        "linking_columns": {name: 0},
+        "linking_bounds": {name: (None, None)},
+        "integer_columns": {},
+        "native_bounds": {},
+    }
+    runtime = MosekTaskRuntime("unused.task", metadata, env=env,
+                               mosek_module=mosek, task=task)
+    return name, runtime
+
+
+def test_allocation_rows_and_relative_weights():
+    name, runtime = _allocation_runtime()
+
+    rows = runtime.allocation_rows()
+
+    assert list(rows) == [0]
+    # The row's right-hand side is 0; the allocation it carries (|-1 * 1|) sets
+    # the scale, so a violation is relative to that.
+    assert runtime.allocation_row_weights(rows, {name: 4.0})[0] == pytest.approx(0.25)
+
+
+def test_light_phase_one_relaxes_only_the_allocation_rows(monkeypatch):
+    monkeypatch.setenv("GRIDPATH_BENDERS_PHASE1_DIAG", "0")
+    name, runtime = _allocation_runtime()
+    rows = runtime.allocation_rows()
+
+    cut = runtime.phase_one(
+        [name], {name: 1.0}, recover=True, only_rows=rows,
+        row_weights=runtime.allocation_row_weights(rows, {name: 1.0}),
+    )
+
+    assert not runtime.phase_one_recovered
+    assert not cut["feasible"]
+    assert cut["restoration_slack"] == pytest.approx(2.0)
+    # Raising the allocation by one unit lowers the violation by one unit.
+    assert cut["benders_lambda"][name] == pytest.approx(-1.0)
+
+
+def test_light_phase_one_gives_no_cut_when_other_rows_are_infeasible(monkeypatch):
+    monkeypatch.setenv("GRIDPATH_BENDERS_PHASE1_DIAG", "0")
+    name, runtime = _allocation_runtime(extra_row=True)
+    rows = runtime.allocation_rows()
+
+    cut = runtime.phase_one(
+        [name], {name: 1.0}, recover=True, only_rows=rows,
+        row_weights=runtime.allocation_row_weights(rows, {name: 1.0}),
+    )
+
+    assert cut is None
+    assert not runtime.phase_one_recovered

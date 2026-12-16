@@ -1089,6 +1089,21 @@ _NATIVE_RETRY_ATTEMPTS = (
         "MSK_DPAR_INTPNT_TOL_DFEAS": "1e-10",
         "MSK_DPAR_INTPNT_TOL_REL_GAP": "1e-10",
     }),
+    # Presolve off: subproblem 37 failed the primal check at 1.6e-2 relative
+    # with every attempt above and then spent an hour in the Pyomo path that
+    # blocked the whole iteration.
+    ("primal simplex, presolve off", {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_PRIMAL_SIMPLEX",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+        "MSK_DPAR_BASIS_TOL_X": "1e-9",
+        "MSK_DPAR_OPTIMIZER_MAX_TIME": "900",
+    }),
+    ("dual simplex, presolve off", {
+        "MSK_IPAR_OPTIMIZER": "MSK_OPTIMIZER_DUAL_SIMPLEX",
+        "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_OFF",
+        "MSK_DPAR_BASIS_TOL_X": "1e-9",
+        "MSK_DPAR_OPTIMIZER_MAX_TIME": "900",
+    }),
 )
 # Attempts made when MOSEK claims a primal infeasibility certificate. A
 # certificate from a badly scaled LP (coefficients 1e-3..250, right-hand sides
@@ -1118,6 +1133,7 @@ _VERIFY_INFEASIBLE_ATTEMPTS = (
 # later stages/trials of a resident (non-offloaded) task.
 _MOSEK_TOLERANCE_DEFAULTS = {
     "MSK_IPAR_PRESOLVE_USE": "MSK_PRESOLVE_MODE_FREE",
+    "MSK_DPAR_OPTIMIZER_MAX_TIME": "-1.0",
     "MSK_DPAR_BASIS_TOL_X": "1.0e-6",
     "MSK_DPAR_INTPNT_TOL_PFEAS": "1.0e-8",
     "MSK_DPAR_INTPNT_TOL_DFEAS": "1.0e-8",
@@ -1156,6 +1172,28 @@ def _native_tight_retry(runtime, key_for_log, lp_optimizer, first_violation):
                 )
                 runtime.set_stage_params(_retry_restore_params(runtime, lp_optimizer))
                 return True, worst
+    # Nothing validated. Last resort before the hours-long Pyomo path: a
+    # zero-objective feasibility LP first, then the real objective from that
+    # feasible basis (4.8e-7 relative violation on subproblem 26).
+    if os.getenv("GRIDPATH_BENDERS_VERIFY_INFEASIBLE", "1") != "0":
+        try:
+            if runtime.recover_via_feasibility(str(key_for_log)):
+                ok, worst = runtime.primal_violation()
+                if ok:
+                    log.warning(
+                        "Native primal check passed after the two-phase "
+                        "feasibility solve for %s: worst relative violation "
+                        "%.3g -> %.3g.", key_for_log, first_violation, worst,
+                    )
+                    runtime.set_stage_params(
+                        _retry_restore_params(runtime, lp_optimizer)
+                    )
+                    return True, worst
+        except Exception as error:  # noqa: BLE001 - fall through to Pyomo
+            log.warning("Two-phase feasibility solve of %s failed: %r",
+                        key_for_log, error)
+    # Keep the task for offline analysis (it holds the fixed linking values).
+    runtime._dump_failed_phase_one(key_for_log, "validation_failed.task")
     # Nothing validated: put the original solution back for the fallback.
     runtime.set_stage_params(_retry_restore_params(runtime, lp_optimizer))
     runtime.optimize(mixed_integer=False)
@@ -1266,14 +1304,32 @@ def _native_task_trial(
             statuses = [runtime.status_summary()]
             recovered = False
             certified = runtime.proved_infeasible()
+            # A certified-infeasible LP goes straight to the native Phase-I with
+            # recovery: cold retries took 5 to 13 h per subproblem, while the
+            # Phase-I basis finishes the real LP in minutes when the
+            # certificate was false and yields the feasibility cut when it
+            # was not.
+            two_phase = (
+                certified
+                and operational_state is None
+                and os.getenv("GRIDPATH_BENDERS_NATIVE_PHASE1", "1") != "0"
+                and os.getenv("GRIDPATH_BENDERS_VERIFY_INFEASIBLE", "1") != "0"
+            )
             if not certified:
                 attempts = _NATIVE_RETRY_ATTEMPTS
+            elif two_phase:
+                attempts = ()
             elif os.getenv("GRIDPATH_BENDERS_VERIFY_INFEASIBLE", "1") != "0":
                 attempts = _VERIFY_INFEASIBLE_ATTEMPTS
             else:
                 attempts = ()
             if attempts:
                 for label, params in attempts:
+                    params = dict(params)
+                    if certified:
+                        params["MSK_DPAR_OPTIMIZER_MAX_TIME"] = os.getenv(
+                            "GRIDPATH_BENDERS_VERIFY_SECONDS", "900"
+                        )
                     runtime.set_stage_params(params)
                     if runtime.optimize(mixed_integer=False):
                         recovered = True
@@ -1290,6 +1346,22 @@ def _native_task_trial(
                     if runtime.proved_infeasible() and not certified:
                         break
                 runtime.set_stage_params(_retry_restore_params(runtime, lp_optimizer))
+            allocation_rows = None
+            if (
+                message.get("allocation_phase_one")
+                and operational_state is None
+                and os.getenv("GRIDPATH_BENDERS_NATIVE_PHASE1", "1") != "0"
+            ):
+                rows_ = runtime.allocation_rows()
+                if len(rows_):
+                    allocation_rows = rows_
+            if two_phase and allocation_rows is None:
+                recovered = runtime.recover_via_feasibility(
+                    str(getattr(key, "subproblem", key))
+                )
+                runtime.set_stage_params(
+                    _retry_restore_params(runtime, lp_optimizer)
+                )
             if not recovered and runtime.dual_infeasible() is not None:
                 # The LP is UNBOUNDED, not infeasible: no feasibility cut can
                 # repair that. Name the variable families on the ray.
@@ -1306,37 +1378,86 @@ def _native_task_trial(
                         "to the Pyomo restoration anyway.".format(key, report)
                     )
             proved_before_phase_one = certified or runtime.proved_infeasible()
-            if not recovered and operational_state is None and os.getenv(
-                "GRIDPATH_BENDERS_NATIVE_PHASE1", "1"
-            ) != "0":
+
+            def _phase_one_result(cut):
+                discrete_cut_phase = bool(all_discrete_linking_names) and (
+                    (master_method == "pj_relax" and restored)
+                    or master_method in ("linearized", "djc")
+                )
+                master_state = None
+                if discrete_cut_phase:
+                    master_state = {
+                        "binary": {n: int(round(values[n])) for n in linking_vars_by_type["binary"] if n in values},
+                        "integer": {n: int(round(values[n])) for n in linking_vars_by_type["integer"] if n in values},
+                    }
+                return dict(
+                    result_common,
+                    native_infeasible=False,
+                    native_validation_ok=True,
+                    native_worst_violation=0.0,
+                    operational_discrete_state=None,
+                    master_discrete_state=master_state,
+                    is_mip=was_operational_mip,
+                    **cut,
+                )
+
+            phase_one_enabled = (
+                not recovered and operational_state is None
+                and os.getenv("GRIDPATH_BENDERS_NATIVE_PHASE1", "1") != "0"
+            )
+            recover_phase_one = (
+                os.getenv("GRIDPATH_BENDERS_PHASE1_RECOVER", "1") != "0"
+            )
+            key_label = str(getattr(key, "subproblem", key))
+            if phase_one_enabled and allocation_rows is not None:
+                # Light Phase-I: only the allocation rows may be violated, with
+                # weights relative to what each row carries. Zero violation
+                # means the certificate was false (the LP is finished from the
+                # Phase-I basis); a positive one is the normalised feasibility
+                # cut; no solution means the infeasibility lies outside the
+                # allocations, and the full Phase-I runs on a fresh task.
+                light_cut = runtime.phase_one(
+                    active, {name: values[name] for name in active},
+                    key_label=key_label, recover=recover_phase_one,
+                    only_rows=allocation_rows,
+                    row_weights=runtime.allocation_row_weights(
+                        allocation_rows, values
+                    ),
+                    linking_values=values,
+                )
+                if runtime.phase_one_recovered:
+                    recovered = True
+                    runtime.set_stage_params(
+                        _retry_restore_params(runtime, lp_optimizer)
+                    )
+                elif light_cut is not None:
+                    return _phase_one_result(light_cut)
+                else:
+                    log.warning(
+                        "Light (allocation-only) Phase-I of %s gave no cut; "
+                        "running the full Phase-I.", key,
+                    )
+                    runtime.open()
+                    runtime.set_linking_values(values)
+                    if op_method == "pj_relax":
+                        runtime.set_integrality(op_names, False)
+                    runtime.set_integrality(discrete_linking, False)
+            if phase_one_enabled and not recovered:
                 # Native Phase-I on the already-loaded task: no Pyomo rebuild,
                 # no model clone. Falls through to the Pyomo restoration only
                 # when it cannot produce a trustworthy certificate.
                 phase_one_cut = runtime.phase_one(
                     active, {name: values[name] for name in active},
-                    key_label=str(getattr(key, "subproblem", key)),
+                    key_label=key_label, recover=recover_phase_one,
+                    linking_values=values,
                 )
-                if phase_one_cut is not None:
-                    discrete_cut_phase = bool(all_discrete_linking_names) and (
-                        (master_method == "pj_relax" and restored)
-                        or master_method in ("linearized", "djc")
+                if runtime.phase_one_recovered:
+                    recovered = True
+                    runtime.set_stage_params(
+                        _retry_restore_params(runtime, lp_optimizer)
                     )
-                    master_state = None
-                    if discrete_cut_phase:
-                        master_state = {
-                            "binary": {n: int(round(values[n])) for n in linking_vars_by_type["binary"] if n in values},
-                            "integer": {n: int(round(values[n])) for n in linking_vars_by_type["integer"] if n in values},
-                        }
-                    return dict(
-                        result_common,
-                        native_infeasible=False,
-                        native_validation_ok=True,
-                        native_worst_violation=0.0,
-                        operational_discrete_state=None,
-                        master_discrete_state=master_state,
-                        is_mip=was_operational_mip,
-                        **phase_one_cut,
-                    )
+                elif phase_one_cut is not None:
+                    return _phase_one_result(phase_one_cut)
             if not recovered:
                 # phase_one() disposes the task, so the certificate flag read
                 # AFTER it always came back False; use the value read before.

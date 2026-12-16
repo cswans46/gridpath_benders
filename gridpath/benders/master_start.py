@@ -516,13 +516,53 @@ def resolve_seed_targets(instance, seed_setting, scenario_directory,
         return lower_targets(), "every continuous variable at its lower bound"
     if key == "auto":
         path = plan_file_path(scenario_directory)
-        if os.path.isfile(path):
-            return _file_targets(instance, path, continuous_names)
-        return lower_targets(), (
-            "no saved plan at %s; every continuous variable at its lower "
-            "bound" % path
-        )
-    return _file_targets(instance, setting, continuous_names)
+        if not os.path.isfile(path):
+            return lower_targets(), (
+                "no saved plan at %s; every continuous variable at its lower "
+                "bound" % path
+            )
+    else:
+        path = setting
+    # Only the plan the run saves itself (benders_incumbent_plan.json) can go
+    # stale; a plan file the user names under another file name is used as is.
+    if os.path.isfile(path) and os.path.basename(path) == PLAN_FILE_NAME:
+        if os.getenv("GRIDPATH_BENDERS_FRESH_SEED", "0") == "1":
+            return _stale_seed(
+                instance, path, lower_targets, "GRIDPATH_BENDERS_FRESH_SEED=1",
+            )
+        targets, note = _file_targets(instance, path, continuous_names)
+        anchored = [n for n in continuous_names if not _is_allocation_name(n)]
+        covered = sum(1 for n in anchored if n in targets) / max(1, len(anchored))
+        minimum = float(os.getenv("GRIDPATH_BENDERS_SEED_MIN_MATCH", "0.99"))
+        if covered < minimum:
+            # Master variables missing from the plan are not anchored by the
+            # projection and land on an arbitrary vertex; the plan comes
+            # from a different model version.
+            return _stale_seed(
+                instance, path, lower_targets,
+                "it holds values for only %.1f%% of the master's continuous "
+                "variables (minimum %.0f%%)" % (100 * covered, 100 * minimum),
+            )
+        return targets, note
+    return _file_targets(instance, path, continuous_names)
+
+
+def _stale_seed(instance, path, lower_targets, reason):
+    """Set a stale plan file aside and seed from the lower bounds instead.
+
+    The run saves a fresh incumbent plan as it goes, so the next run starts
+    from a plan that belongs to this model.
+    """
+    stale = path + ".stale"
+    try:
+        os.replace(path, stale)
+        moved = "moved to %s" % stale
+    except OSError as exc:
+        moved = "could not be moved (%r)" % exc
+    return lower_targets(), (
+        "saved plan %s ignored (%s; %s); every continuous variable at its "
+        "lower bound" % (path, reason, moved)
+    )
 
 
 def _file_targets(instance, path, continuous_names):
